@@ -22,6 +22,11 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ---
 
+### 2.3 App watcher + 2.5 Room outbox — DONE
+- NEW `enforce/AppWatcherReceiver.kt` + manifest (PACKAGE_ADDED/PACKAGE_REMOVED, scheme=package): queues `app_installed`/`app_removed` events with label; ignores EXTRA_REPLACING (updates). Per Claude consult #5: the watcher NEVER edits the policy — unlisted-app blocking already falls back to `new_app_default` via StateResolver; the parent's decision arrives as the next policy version.
+- Outbox upgraded from prefs-JSON to **Room** (`enforce/OutboxDatabase.kt`: `OutboxEvent` entity + DAO insert/peekTop/deleteThrough/count; `EventOutbox` kept the same enqueue() API, now async on IO scope). Room 2.7.2 (2.6.1's kapt can't read Kotlin 2.1 metadata — `kotlinx-metadata` version clash, fixed by bumping).
+- On-device verified: `outbox.db` created on first event; row `(1, clock_changed, ..., {"debug":true})` persisted and read back. NOTE: API 34+ forbids adb spoofing PACKAGE_ADDED/TIME_SET (`SecurityException: not allowed to send broadcast ... from uid=2000`) — receivers work, but simulated broadcasts need a custom debug action (`com.outgate.family.agent.DEBUG_ENQUEUE` added to ClockChangeReceiver) or a real install/clock change.
+
 ### 2.2 Enforcement core (schedules, limits, Pause Internet) — DONE (engine + wiring; end-to-end F2/F3 with hub at Phase 3)
 - NEW `enforce/EnforcementEngine.kt`: resolves network-allowed NOW combining (1) `policy.paused` Pause Internet — third-party blocked everywhere, system apps exempt; (2) `time.windows` schedule — windows are ALLOWED periods (days 0=Sun..6=Sat per schema, start/end HH:mm, overnight wrap supported; empty windows = no restriction); (3) daily limits via `UsageStatsManager` INTERVAL_DAILY foreground totals vs `per_app_minutes` + `daily_minutes` (counters live in UsageStats, NOT the policy file — Claude consult #5). No usage-access grant → limits unenforced, logged once/10min.
 - NEW `enforce/EventOutbox.kt`: minimal durable event queue (SharedPreferences JSON; Room upgrade in 2.5) — feeds clock_changed and later app_installed/requests.

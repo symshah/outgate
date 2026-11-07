@@ -17,6 +17,11 @@ class ClockChangeReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
+            // Debug-only: exercise the outbox without a real clock change (adb-sendable).
+            "com.outgate.family.agent.DEBUG_ENQUEUE" -> {
+                EventOutbox.enqueue("clock_changed", mapOf("debug" to true))
+                Log.i(TAG, "debug enqueue done")
+            }
             Intent.ACTION_TIME_CHANGED -> {
                 val t = Instant.now().atZone(ZoneId.systemDefault())
                 Log.i(TAG, "device time changed -> ${t.toLocalDateTime()}")

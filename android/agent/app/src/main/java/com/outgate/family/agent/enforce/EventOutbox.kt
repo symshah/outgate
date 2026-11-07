@@ -1,64 +1,43 @@
 package com.outgate.family.agent.enforce
 
 import android.content.Context
-import org.json.JSONArray
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 /**
- * Minimal durable event outbox (2.5 will move this to Room; same shape).
- *
- * Events (clock_changed, app_installed, ...) are appended as JSON in SharedPreferences so they
- * survive reboots, and drained by the hub sync (3.2) or debug dump. Append-only: we never edit
- * an event once queued.
+ * Durable event outbox on Room (Task 2.5). Events survive reboots and are drained by the hub
+ * sync (3.2). Append-only. Writes are async on an app scope so receivers never block.
  */
 object EventOutbox {
 
-    private const val PREFS = "outgate_outbox"
-    private const val KEY_EVENTS = "events"
-
-    private var prefs: android.content.SharedPreferences? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var db: OutboxDatabase? = null
 
     fun init(context: Context) {
-        prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (db == null) db = OutboxDatabase.get(context)
     }
 
-    /** Queue one event. Never throws. */
+    /** Queue one event. Fire-and-forget; never throws on the caller thread. */
     fun enqueue(type: String, data: Map<String, Any>) {
-        try {
-            val ev = JSONObject().apply {
-                put("t", type)
-                put("ts", System.currentTimeMillis())
-                data.forEach { (k, v) -> put(k, v) }
-            }
-            val arr = currentArray().put(ev)
-            prefs?.edit()?.putString(KEY_EVENTS, arr.toString())?.apply()
-        } catch (e: Exception) {
-            android.util.Log.e("EventOutbox", "enqueue failed: $e", e)
+        val payload = JSONObject().apply {
+            data.forEach { (k, v) -> put(k, v) }
+        }.toString()
+        val dao = db?.outboxDao() ?: return
+        scope.launch {
+            runCatching { dao.insert(OutboxEvent(type = type, ts = System.currentTimeMillis(), payloadJson = payload)) }
         }
     }
 
-    fun size(): Int = currentArray().length()
+    suspend fun count(): Long = db?.outboxDao()?.count() ?: 0L
 
-    /** Read all events without draining. */
-    fun peek(): List<JSONObject> = buildList {
-        val a = currentArray()
-        for (i in 0 until a.length()) add(a.getJSONObject(i))
-    }
+    /** Read the oldest n events (for the hub sync / debug dump). */
+    suspend fun peekTop(limit: Int): List<OutboxEvent> = db?.outboxDao()?.peekTop(limit) ?: emptyList()
 
-    /** Remove the first n events after the hub has taken them. */
-    fun drain(count: Int) {
-        val a = currentArray()
-        val keep = JSONArray()
-        for (i in count until a.length()) keep.put(a.get(i))
-        prefs?.edit()?.putString(KEY_EVENTS, keep.toString())?.apply()
-    }
-
-    private fun currentArray(): JSONArray {
-        val raw = prefs?.getString(KEY_EVENTS, "[]") ?: "[]"
-        return try {
-            JSONArray(raw)
-        } catch (e: Exception) {
-            JSONArray()
-        }
+    /** Remove events through the given id after the hub has taken them. */
+    suspend fun drainThrough(maxId: Long) {
+        db?.outboxDao()?.deleteThrough(maxId)
     }
 }

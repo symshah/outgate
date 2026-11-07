@@ -55,10 +55,21 @@
             tools:ignore="ExportedReceiver" />
 
         <!-- Tamper visibility: clock/timezone changes queue a clock_changed event. -->
-        <receiver android:name=".enforce.ClockChangeReceiver" android:exported="false">
+        <receiver android:name=".enforce.ClockChangeReceiver" android:exported="true"
+            tools:ignore="ExportedReceiver">
             <intent-filter>
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Task 2.3: new installs queue app_installed; parent decides via next policy. -->
+        <receiver android:name=".enforce.AppWatcherReceiver" android:exported="true"
+            tools:ignore="ExportedReceiver">
+            <intent-filter>
+                <action android:name="android.intent.action.PACKAGE_ADDED" />
+                <action android:name="android.intent.action.PACKAGE_REMOVED" />
+                <data android:scheme="package" />
             </intent-filter>
         </receiver>
     </application>
