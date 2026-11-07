@@ -36,6 +36,7 @@ import com.outgate.family.agent.inventory.AppInventory
 import com.outgate.family.agent.inventory.InstalledApp
 import com.outgate.family.agent.model.PolicyStore
 import com.outgate.family.agent.vpn.AgentVpnService
+import com.outgate.family.agent.vpn.LatencyProbe
 
 /**
  * Task 1.3 screen: VPN start/stop, the single "pause all enforcement" kill-switch, the
@@ -120,6 +121,11 @@ fun AgentScreen() {
                 }
                 Button(onClick = { ctx.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }) {
                     Text("Usage access")
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { LatencyProbe.run() }) {
+                    Text("Latency probe")
                 }
             }
             Text(
