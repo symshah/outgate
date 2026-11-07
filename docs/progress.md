@@ -22,6 +22,23 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ---
 
+### 2.1b Policy envelope + repository — DONE (Claude consult #5 design)
+- NEW `model/PolicyEnvelope.kt`: schemaversion/policyversion/issuedat/policy/signature(reserved 3.2) — whole-replace doc, never merged.
+- NEW `model/PolicyRepository.kt`: `AtomicFile` (temp+rename) writes; rejects schema>1 and any policyVersion<=current (monotonic); publishes `StateFlow<Policy>` that enforcement observes (no enforcement reads the file); file in `noBackupFilesDir`; load chain = disk → bundled restrictive default (unknownAppDefault BLOCK, empty apps, NO YouTube block); `json { ignoreUnknownKeys; encodeDefaults }`.
+- NEW `model/StateResolver.kt`: explicit policy state wins; unlisted → `newAppDefault` (ASK=blocked until parent decides, since no hub yet); system apps always allowed.
+- MOD `model/PolicyStore.kt`: now resolves via `PolicyRepository` + `StateResolver`; pause flag still gates everything (persisted).
+- NEW `debug/DebugPolicyReceiver.kt` + manifest: `adb shell am broadcast -n <pkg>/.debug.DebugPolicyReceiver -a <pkg>.DEBUG_APPLY_POLICY --es path <app-readable-path>` → reads envelope → `PolicyRepository.apply()` — the same entry point the 3.2 hub uses. No-op in release (BuildConfig.DEBUG gate; buildConfig=true added).
+- MOD `MainActivity.kt`: `PolicyRepository.init` before `PolicyStore.init`.
+- Tests: 8/8 (policy/envelope parse, resolver explicit/default/system, pause gate).
+- On-device verified: first boot logs "bundled restrictive default"; debug import of a v7 envelope → "policy applied: v7 / ACCEPTED"; `no_backup/policy.json` written. NOTE: scoped storage blocks /sdcard reads → push into `files/` via `run-as` then broadcast with the private path (documented in the receiver kdoc).
+
+### Phase 2 — Claude consult #5 (fresh session, 2026-11-07): policy source = disk JSON, whole-replace only
+- Verdict: go with (a) — device JSON policy file. Full response: `docs/claude-consults/responses/2026-11-07-task12b-outcome-and-phase2.md`.
+- `PolicyEnvelope` (schemaVersion, policyVersion monotonic, issuedAt, policy, signature reserved 3.2). `PolicyRepository.apply(envelope)`: check schema, reject <= current version, atomic `AtomicFile` write, publish to `StateFlow<Policy>`; enforcement never reads the file.
+- Only the hub writes policy.json; usage counters/grant expiry/events live in separate stores. `unknownAppDefault` falls back for unlisted packages; app watcher only emits app_installed (2.3).
+- File in `noBackupFilesDir`; load falls back last-good → bundled restrictive default (never allow-all, no YouTube block in it). enforcementPaused goes behind BuildConfig.DEBUG before 1.4 (release-build bypass). Debug import broadcast receiver for adb-pushed policies. Clock-change listener in 2.2. kotlinx.serialization ignoreUnknownKeys.
+- **Order: 2.1b (envelope+repo+import) → 2.2 (state resolution, limits, schedules, Pause Internet) → 2.3 watcher → 2.5 outbox → 2.4 child UI.**
+
 ### 1.2b DECISION (user + Claude rule, 2026-11-07): relay stays for 1.4; tun2socks/lwIP = documented fallback
 - Soak found the pause-restart bug (fixed, `c1b6f0a`) but NO relay stall — pages load in <1s through the tunnel, latency measured 1.7ms (under the <5ms target). Applies Claude consult #4's rule verbatim: "Clean: keep the current model into 1.4, with tun2socks as the documented fallback." User chose B (move on).
 - Fallback path if 1.4's 24h soak stalls: gVisor-netstack-based Go stack (per-flow src/dst metadata for getConnectionOwnerUid) over hev-socks5-tunnel (lean, but must confirm source-address recovery). 30-min spike + block-YouTube-by-UID acceptance test before committing to one.

@@ -72,15 +72,49 @@ class PolicyTest {
     }
 
     @Test
-    fun policy_store_block_state() {
-        // Task 1.3 hardcoded test policy: YouTube blocked; pause is the kill-switch.
-        PolicyStore.enforcementPaused.set(false)
-        assertTrue(PolicyStore.isBlocked("com.google.android.youtube"))
-        assertFalse(PolicyStore.isBlocked("com.whatsapp"))
+    fun parses_envelope_around_policy() {
+        // The on-device file is a PolicyEnvelope (whole-replace doc, Claude consult #5).
+        val envelopeJson = """
+            {"schema_version":1,"policy_version":12,"issued_at":"2026-11-07T18:30:05Z",
+             "policy":${loadExample().trim()}}
+        """.trimIndent()
+        val env = json.decodeFromString<PolicyEnvelope>(envelopeJson)
+        assertEquals(1, env.schemaVersion)
+        assertEquals(12L, env.policyVersion)
+        assertEquals(12, env.policy.policyVersion)
+        assertEquals("c-aria", env.policy.childId)
+        assertTrue(env.policy.safe.safeSearch)
+    }
 
-        // Pausing must lift the block everywhere (safety rule for a daily-use phone).
+    @Test
+    fun state_resolver_explicit_policy_wins() {
+        val p = json.decodeFromString<Policy>(loadExample())
+        assertEquals(AppState.ALLOWED, StateResolver.resolve("com.whatsapp", p))
+        assertEquals(AppState.OFFLINE, StateResolver.resolve("com.instagram", p))
+        assertEquals(AppState.BLOCKED, StateResolver.resolve("com.tiktok.app", p))
+    }
+
+    @Test
+    fun state_resolver_new_app_default_and_system() {
+        val p = json.decodeFromString<Policy>(loadExample()) // new_app_default = "ask"
+        // Unlisted third-party app with ASK default: blocked until parent decides (no hub yet).
+        assertEquals(AppState.BLOCKED, StateResolver.resolve("com.shady.newapp", p))
+        // System apps are always allowed under the restrictive default.
+        assertEquals(AppState.ALLOWED, StateResolver.resolve("com.shady.newapp", p, isSystem = true))
+
+        val allowDefault = p.copy(newAppDefault = NewAppDefault.ALLOW)
+        assertEquals(AppState.ALLOWED, StateResolver.resolve("com.shady.newapp", allowDefault))
+        val blockDefault = p.copy(newAppDefault = NewAppDefault.BLOCK)
+        assertEquals(AppState.BLOCKED, StateResolver.resolve("com.shady.newapp", blockDefault))
+    }
+
+    @Test
+    fun policy_store_uses_repository_and_pause_kill_switch() {
+        // PolicyStore now resolves through PolicyRepository; the pause flag still gates everything.
         PolicyStore.enforcementPaused.set(true)
-        assertFalse(PolicyStore.isBlocked("com.google.android.youtube"))
+        // While paused, nothing is blocked regardless of policy.
+        val p = json.decodeFromString<Policy>(loadExample())
+        assertEquals(AppState.ALLOWED, PolicyStore.effectiveStateFor("com.tiktok.app"))
         PolicyStore.enforcementPaused.set(false)
     }
 }

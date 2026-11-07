@@ -41,30 +41,12 @@ object PolicyStore {
         prefs?.edit()?.putBoolean(KEY_PAUSED, paused)?.apply()
     }
 
-    /** Test policy used in Task 1.3: YouTube is the blocked app; everything else is free. */
-    private val testPolicy = Policy(
-        id = "0a1b2c3d-0002-4000-8000-000000000000",
-        ts = "2026-11-07T18:30:05Z",
-        policyVersion = 12,
-        childId = "c-device",
-        mode = Mode.LITE,
-        safe = SafeSettings(dnsBlocklists = listOf("family")),
-        apps = mapOf(
-            // YouTube is the hardcoded Task-1.3 block target.
-            "com.google.android.youtube" to AppState.BLOCKED,
-        ),
-        time = TimeRules(),
-        newAppDefault = NewAppDefault.ASK,
-    )
-
-    private val current: Policy = testPolicy
-
-    fun get(): Policy = current
+    fun get(): Policy = PolicyRepository.current()
 
     /** Effective state of a package: BLOCKED only if block decisions are live. */
     fun effectiveStateFor(packageName: String): AppState {
         if (enforcementPaused.get()) return AppState.ALLOWED
-        return current.apps[packageName] ?: AppState.ALLOWED
+        return StateResolver.resolve(packageName, PolicyRepository.current())
     }
 
     fun isBlocked(packageName: String): Boolean =
