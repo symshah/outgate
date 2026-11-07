@@ -24,7 +24,7 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ## 2026-11-07
 
-### 1.2 Agent VPN core — CODE COMPLETE, BUILD GREEN (runtime check pending test phone)
+### 1.2 Agent VPN core — DONE (built + runtime-verified on S23 Ultra 2026-11-07)
 - Files (all new/changed inside `android/agent/app` only, per approved boundary):
   - NEW `vpn/AgentVpnService.kt`: VpnService; 10.8.0.1/32 + `fd00:8::1/128`, default routes 0.0.0.0/0 + `::/0`, MTU 1280, `addDnsServer("10.8.0.2")` (virtual IP → all DNS forced into the app); tun fd → PacketForwarder; service protected.
   - NEW `vpn/PacketForwarder.kt`: userspace IPv4 relay off the tun fd — UDP :53 proxied to 1.1.1.1 and **answered as the queried address** (`DnsSession`; catches hardcoded 8.8.8.8); UDP :443 (QUIC) + :853 (DoQ) blackholed; **TCP :853 (DoT) RSTed**; other UDP relayed; TCP relayed via real Sockets with handshake faked toward the tun; **IPv6 dropped (countered) so apps fall back to IPv4**; per-session threads, 5-tuple session map, idle timeout; `vpn.protect()` on every relay socket (instance method in API 36).
@@ -40,7 +40,10 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 - **Known gap (logged)**: DoH over plain TCP 443 can't be port-blocked. Chrome's secure-DNS auto mode won't upgrade our non-provider resolver (10.8.0.2), but user-configured DoH (dns.google/dns.quad9.net) bypasses. Later task: IP/SNI blocklist of known DoH endpoints.
 - **eBPF removed from the plan** (unrooted apps can't load eBPF — Claude).
 - **New task 1.2b "relay hardening" (before Phase 2)**: (a) single-threaded NIO Selector loop; (b) tun2socks/lwIP library (Claude's pick if the 5-min soak shows stalls); (c) DNS-only VPN as fallback architecture. Per-connection-thread model stays only as the 1.2 test baseline.
-- REMAINING (task's runnable check): with VPN active — Chrome loads pages, DNS hits the app (logcat), QUIC blackholed, DoT RSTed, normal traffic relays. Needs the test phone connected (`adb devices` empty).
+- RUNNABLE CHECK — PASSED on S23 Ultra (user-confirmed): Chrome loads `google.com` with the VPN up; QUIC/DNS/DoT handled in-app. Two runtime bugs found & fixed during device test:
+  - **App crash on VPN open** → `AgentVpnService` was missing `android:permission="android.permission.BIND_VPN_SERVICE"` on the `<service>` (VPN bind denied → `AndroidRuntime` crash). Fixed in manifest.
+  - **Forwarder thread died 1ms after start (google.com hung)** → the TUN fd returns **non-blocking** from `VpnManagerService`; the first `Os.read` threw `EAGAIN`, the old `catch{break}` killed the loop silently (no log). Fixed: clear `O_NONBLOCK` via `Os.fcntlInt(tun, F_SETFL=4, flags and ~O_NONBLOCK)` in the forwarder `init`, and treat `errno==EAGAIN(11)` as a `continue` (retry) not fatal. Tag is `AgentVpnFwd`, not `PacketForwarder` (correct logcat filter).
+  - Logged but not blocking: an NIO `BufferUnderflowException` ("src.length=40 srcPos=-96 dst.length=136…") occasionally logged on TCP session teardown — added full stack-trace logging to `pumpInbound`'s catch to pin it; surfaced only after relay works.
 - **On-device checklist** (run when a phone is attached):
   1. `assembleDebug`, `adb install -r`, `adb logcat -s AgentVpn PacketForwarder`
   2. VPN on → open Chrome: page loads; logcat shows DNS hitting the app
