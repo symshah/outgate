@@ -12,6 +12,30 @@ public sealed class DeviceRepository
     private readonly FamilyDb _db;
     internal DeviceRepository(FamilyDb db) => _db = db;
 
+    public DeviceRow? GetByAgentId(string agentId)
+    {
+        lock (_db.Gate)
+        {
+            using var cmd = _db.Connection.CreateCommand();
+            cmd.CommandText = "SELECT id,child_id,model,android_version,agent_version,timezone,device_key_pub,assigned_child_id,applied_policy_version,last_seen_at,status FROM device WHERE agent_id=$a LIMIT 1;";
+            cmd.Parameters.AddWithValue("$a", agentId);
+            using var r = cmd.ExecuteReader();
+            return r.Read() ? Read(r) : null;
+        }
+    }
+
+    public void SetAgentId(long id, string agentId)
+    {
+        lock (_db.Gate)
+        {
+            using var cmd = _db.Connection.CreateCommand();
+            cmd.CommandText = "UPDATE device SET agent_id=$a WHERE id=$id;";
+            cmd.Parameters.AddWithValue("$a", agentId);
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
     public long Add(string model, string? timezone = null)
     {
         lock (_db.Gate)

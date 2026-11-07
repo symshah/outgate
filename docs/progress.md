@@ -22,6 +22,12 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ---
 
+### 3.2 Sync host — PARTIAL (core DONE + tested: hello registers device, pushes policy, idempotent; mDNS/firewall/tray wiring remain)
+- NEW `src/Outbound.Family/FamilySyncHost.cs`: Kestrel (slim host) WebSocket at `/sync`, port 47800. Handles `hello` → idempotent device registration by `agent_id` (migration 002 added unique agent_id column), DPAPI-encrypts pub_key, replies `hello` (+ device_id, policy_version, ok), pushes latest policy snapshot (looked up by ASSIGNED child per Claude consult #6 — assigned_child_id), then pending commands (marked sent). Unknown/bad messages ack(false) — never hang the agent. `HubLog` sink keeps the lib free of Outbound.Core (consult #6).
+- NEW `Migrations/002_agent_id.sql` + `DeviceRepository.GetByAgentId/SetAgentId`.
+- NEW `tests/Outbound.Family.Tests/SyncHostTests.cs`: real ClientWebSocket against a real host — hello→device+policy received, repeated-hello registers once, unknown msg ack(false). **14/14 Family tests + 129/129 existing pass.**
+- REMAINING for 3.2 done-state: `MdnsAdvertiser` (UDP 5353 `_outgate._tcp.local`), `FamilyFirewall` (netsh allow TCP 47800 Private profile only), and tray host wiring in `MainWindow` ctor gated by settings `family.enabled` / `OUTBOUND_FAMILY=1` (existing behaviour unchanged). Start there next session.
+
 ### 3.1 Outbound.Family library + family.db — DONE (Claude consult #6 design; acceptance bar met: 11/11 new + 129/129 existing tests pass)
 - NEW `src/Outbound.Family/` (net8.0-windows, Microsoft.Data.Sqlite 10.0.14 + ProtectedData) + `tests/Outbound.Family.Tests/` (xunit, temp-file DB per test — NOT :memory:, so WAL/migrations run like production). Added to Outbound.sln.
 - `FamilyDb`: WAL once, `foreign_keys=ON` + `busy_timeout=5000` per connection; `PRAGMA user_version`-driven ordered migrations from embedded resources (Migrations/001_init.sql) in one transaction per version.
