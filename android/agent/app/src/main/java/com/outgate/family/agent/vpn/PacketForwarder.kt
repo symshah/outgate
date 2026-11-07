@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.VpnService
 import android.system.Os
 import com.outgate.family.agent.model.PolicyStore
+import com.outgate.family.agent.model.StateResolver
 import android.util.Log
 import java.io.FileDescriptor
 import java.io.FileOutputStream
@@ -261,7 +262,9 @@ class PacketForwarder(
         } catch (e: Exception) {
             emptyList()
         }
-        return pkgs.any { PolicyStore.isBlocked(it) }
+        // Task 2.2: full policy decision — explicit state (BLOCKED/OFFLINE) OR Pause Internet /
+        // schedule windows / daily limits via StateResolver + EnforcementEngine.
+        return pkgs.none { PolicyStore.networkAllowed(it, StateResolver.isSystemApp(pm, it)) }
     }
 
     private fun resolveOwnerUid(

@@ -1,6 +1,7 @@
 package com.outgate.family.agent.model
 
 import android.content.Context
+import com.outgate.family.agent.enforce.EnforcementEngine
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -51,4 +52,17 @@ object PolicyStore {
 
     fun isBlocked(packageName: String): Boolean =
         effectiveStateFor(packageName) == AppState.BLOCKED
+
+    /**
+     * The VPN drop decision (Task 2.2): a flow may use the network iff the app state is not
+     * blocked/offline AND policy enforcement (Pause Internet, schedule windows, daily limits)
+     * allows it NOW. System apps bypass policy-level network rules but still obey explicit
+     * app state (and enforcementPaused).
+     */
+    fun networkAllowed(packageName: String, isSystem: Boolean): Boolean {
+        if (enforcementPaused.get()) return true
+        val state = StateResolver.resolve(packageName, PolicyRepository.current(), isSystem)
+        if (state != AppState.ALLOWED) return false // BLOCKED or OFFLINE => no network
+        return EnforcementEngine.networkAllowed(packageName, isSystem)
+    }
 }

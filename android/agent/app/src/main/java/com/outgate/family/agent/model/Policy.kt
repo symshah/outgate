@@ -22,6 +22,7 @@ data class Policy(
     @SerialName("apps") val apps: Map<String, AppState>,
     @SerialName("time") val time: TimeRules,
     @SerialName("new_app_default") val newAppDefault: NewAppDefault,
+    @SerialName("paused") val paused: Boolean = false,
 )
 
 @Serializable

@@ -131,6 +131,10 @@
         "block",
         "allow"
       ]
+    },
+    "paused": {
+      "type": "boolean",
+      "description": "Parent-issued Pause Internet. When true, third-party app network is blocked everywhere (system apps stay allowed). Distinct from the agent's debug kill switch."
     }
   }
 }

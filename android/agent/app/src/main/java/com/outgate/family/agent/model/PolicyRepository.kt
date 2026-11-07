@@ -34,11 +34,16 @@ object PolicyRepository {
     val policy: StateFlow<Policy> = _policy
 
     private var file: File? = null
+    private var appContextRef: Context? = null
 
     @Volatile private var latestVersion: Long = 0
 
+    /** App context kept for services that need system access from the policy layer. */
+    fun appContext(): Context? = appContextRef
+
     /** Call once at app start. */
     fun init(context: Context) {
+        appContextRef = context.applicationContext
         val f = File(context.noBackupFilesDir, FILE_NAME)
         file = f
         val envelope = loadEnvelopeFrom(f)
@@ -56,6 +61,12 @@ object PolicyRepository {
     fun current(): Policy = _policy.value
 
     fun currentVersion(): Long = latestVersion
+
+    /** Test-only seam (JVM tests): replace the in-memory policy without disk I/O. */
+    fun _policyForTest(p: Policy) {
+        _policy.value = p
+        latestVersion = p.policyVersion.toLong()
+    }
 
     /**
      * Whole-replace the policy. Returns true when accepted (schema ok + strictly newer).

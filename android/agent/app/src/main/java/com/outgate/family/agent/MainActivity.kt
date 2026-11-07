@@ -13,6 +13,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         PolicyRepository.init(applicationContext) // load policy (disk -> bundled default) first
         PolicyStore.init(applicationContext) // load persisted pause state before any screen
+        com.outgate.family.agent.enforce.EnforcementEngine.init(applicationContext)
         setContent {
             MaterialTheme {
                 AgentScreen()

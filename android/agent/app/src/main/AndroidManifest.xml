@@ -53,6 +53,14 @@
             android:name=".debug.DebugPolicyReceiver"
             android:exported="true"
             tools:ignore="ExportedReceiver" />
+
+        <!-- Tamper visibility: clock/timezone changes queue a clock_changed event. -->
+        <receiver android:name=".enforce.ClockChangeReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

@@ -22,6 +22,17 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ---
 
+### 2.2 Enforcement core (schedules, limits, Pause Internet) — DONE (engine + wiring; end-to-end F2/F3 with hub at Phase 3)
+- NEW `enforce/EnforcementEngine.kt`: resolves network-allowed NOW combining (1) `policy.paused` Pause Internet — third-party blocked everywhere, system apps exempt; (2) `time.windows` schedule — windows are ALLOWED periods (days 0=Sun..6=Sat per schema, start/end HH:mm, overnight wrap supported; empty windows = no restriction); (3) daily limits via `UsageStatsManager` INTERVAL_DAILY foreground totals vs `per_app_minutes` + `daily_minutes` (counters live in UsageStats, NOT the policy file — Claude consult #5). No usage-access grant → limits unenforced, logged once/10min.
+- NEW `enforce/EventOutbox.kt`: minimal durable event queue (SharedPreferences JSON; Room upgrade in 2.5) — feeds clock_changed and later app_installed/requests.
+- NEW `enforce/ClockChangeReceiver.kt` + manifest (TIME_SET / TIMEZONE_CHANGED): queues `clock_changed` events — tamper visibility (child can change the clock to dodge schedules).
+- MOD `model/Policy.kt` + `protocol/policy.schema.json`: added optional `paused` (parent Pause Internet; distinct from dev kill-switch — Claude); schema still validates with the C# hub.
+- MOD `model/PolicyStore.kt`: new `networkAllowed(pkg, isSystem)` — explicit state (BLOCKED/OFFLINE) OR pause/schedule/limits gate the network; system apps bypass policy rules but obey explicit state.
+- MOD `vpn/PacketForwarder.kt`: `isBlockedFlow` now uses `PolicyStore.networkAllowed` + `StateResolver.isSystemApp` (was `isBlocked` only).
+- Tests: **14/14** (PolicyTest 8 incl. envelope+resolver+pause gate; EnforcementEngineTest 6 — weekday/weekend/overnight windows, pause blocks 3rd-party/allows system).
+- On-device: v7/v8/v9 envelopes imported via debug receiver through `PolicyRepository.apply` (same path hub sync uses); v8 paused=true accepted and enforced, v9 pause=false accepted (flip = control). System-context curl bypasses UID drop by design (system never blocked).
+- Known: F2/F3 "laptop off" acceptance needs the hub UI (Phase 3) to author/observe schedules+limits end-to-end; engine behavior covered by unit tests until then.
+
 ### 2.1b Policy envelope + repository — DONE (Claude consult #5 design)
 - NEW `model/PolicyEnvelope.kt`: schemaversion/policyversion/issuedat/policy/signature(reserved 3.2) — whole-replace doc, never merged.
 - NEW `model/PolicyRepository.kt`: `AtomicFile` (temp+rename) writes; rejects schema>1 and any policyVersion<=current (monotonic); publishes `StateFlow<Policy>` that enforcement observes (no enforcement reads the file); file in `noBackupFilesDir`; load chain = disk → bundled restrictive default (unknownAppDefault BLOCK, empty apps, NO YouTube block); `json { ignoreUnknownKeys; encodeDefaults }`.
