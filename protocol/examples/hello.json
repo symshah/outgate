@@ -1,0 +1,15 @@
+{
+  "t": "hello",
+  "id": "0a1b2c3d-0001-4000-8000-000000000000",
+  "ts": "2026-11-07T18:30:00Z",
+  "agent_id": "agent-9f2c",
+  "device_name": "Aria Pixel 7a",
+  "android_api": 34,
+  "agent_version": "0.1.0",
+  "pub_key": "BASE64_UNCOMPRESSED_P256_POINT_65_BYTES_PLACEHOLDERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "caps": [
+    "vpn",
+    "device_admin",
+    "usage_stats"
+  ]
+}

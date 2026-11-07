@@ -1,0 +1,30 @@
+{
+  "t": "events",
+  "id": "0a1b2c3d-0005-4000-8000-000000000000",
+  "ts": "2026-11-07T18:32:00Z",
+  "seq": 482,
+  "events": [
+    {
+      "ts": "2026-11-07T18:31:58Z",
+      "type": "app_start",
+      "data": {
+        "pkg": "com.instagram"
+      }
+    },
+    {
+      "ts": "2026-11-07T18:31:59Z",
+      "type": "new_app",
+      "data": {
+        "pkg": "com.example.game"
+      }
+    },
+    {
+      "ts": "2026-11-07T18:32:00Z",
+      "type": "time_request",
+      "data": {
+        "minutes": 30,
+        "reason": "homework"
+      }
+    }
+  ]
+}
