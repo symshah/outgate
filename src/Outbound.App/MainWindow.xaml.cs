@@ -11,6 +11,7 @@ using Outbound.Core.Network;
 using Outbound.Core.Policy;
 using Outbound.Core.Rules;
 using Outbound.Core.Store;
+using Outbound.Family;
 using Microsoft.Web.WebView2.Core;
 using ScottPlot;
 using Wpf.Ui.Appearance;
@@ -45,6 +46,10 @@ public partial class MainWindow : FluentWindow
     private long _lastMapPush = 0;      // UTC ticks of last map payload sent
     private bool _mapSelfTested;        // one-shot: run JS self-test on first data-rich push
     private IpcServer? _ipc;            // Phase 5: named-pipe server for outboundctl / MCP
+    // 3.2 OutGate Family: hub sync host + LAN discovery beacon (gated by settings "familyEnabled" or OUTBOUND_FAMILY=1).
+    private FamilyDb? _familyDb;
+    private FamilySyncHost? _familyHost;
+    private MdnsAdvertiser? _familyMdns;
 
     /// <summary>Exposed for the tray flyout (Phase 3 item 2).</summary>
     public OutboundEngine Engine => _engine;
@@ -134,6 +139,7 @@ public partial class MainWindow : FluentWindow
             if (App.StartupMode is string m && Enum.TryParse<Outbound.Core.Policy.Mode>(m, true, out var mm))
                 _policy.Engine.Settings.Mode = mm;
             LoadSettingsUi();
+            StartFamilyIfEnabled(); // 3.2: family hub (if enabled in settings)
             RefreshRules(); RefreshReview(); UpdateStatus();
             // --page override (used by tests and the Phase 5 CLI); default Overview.
             var sp = App.StartupPage;
@@ -194,7 +200,11 @@ public partial class MainWindow : FluentWindow
         _backdropDebounce.Tick += (_, _) => { _backdropDebounce.Stop(); CaptureGlassBackdrop(); };
         SizeChanged += (_, _) => { _backdropDebounce.Stop(); _backdropDebounce.Start(); };
         ThemeManager.Changed += () => Dispatcher.BeginInvoke(CaptureGlassBackdrop, System.Windows.Threading.DispatcherPriority.Loaded);
-        Closing += (_, _) => { _refresh.Stop(); try { MapWeb.Dispose(); } catch { /* already disposed */ } _ipc?.Dispose(); _engine.Dispose(); _policy.Dispose(); _store.Dispose(); };
+        Closing += (_, _) => { _refresh.Stop(); try { MapWeb.Dispose(); } catch { /* already disposed */ } _ipc?.Dispose();
+            try { _familyMdns?.Dispose(); } catch { }
+            try { _familyHost?.DisposeAsync().AsTask().Wait(2000); } catch { }
+            _familyDb?.Dispose();
+            _engine.Dispose(); _policy.Dispose(); _store.Dispose(); };
 
         // Ask prompt window (Phase 3 item 3): open on new prompts, refresh when one resolves.
         void PumpAsk() => Dispatcher.BeginInvoke(() => ((App)Application.Current).EnsureAsk(_policy)?.Refresh());
@@ -1024,10 +1034,11 @@ public partial class MainWindow : FluentWindow
     private void UpdateStatus(string note = "")
     {
         string elev = FirewallEnforcer.CheckElevation() ? "elevated" : "user-mode";
+        string fam = _familyHost?.Running == true ? $" · family:{FamilySyncHost.DefaultPort}" : "";
         string mon = _engine.LiveMonitoring
             ? $"{_engine.Source} · {_engine.NetEvents} net / {_engine.DnsEvents} dns events"
             : $"monitoring OFF ({_engine.Source})";
-        StatusText.Text = $"{mon} · {elev}{note}";
+        StatusText.Text = $"{mon} · {elev}{fam}{note}";
         UpdateMonitoringBanner();
     }
 
@@ -1049,6 +1060,62 @@ public partial class MainWindow : FluentWindow
             OvMonitoringBanner.Visibility = Visibility.Visible;
         }
         catch { /* the banner must never break rendering */ }
+    }
+
+    // ---------- 3.2 OutGate Family: hub wiring ----------
+
+    /// <summary>Family gate: settings.json "familyEnabled" == true, or OUTBOUND_FAMILY=1 (dev/tests).</summary>
+    private static bool FamilyEnabled()
+    {
+        if (string.Equals(Environment.GetEnvironmentVariable("OUTBOUND_FAMILY"), "1", StringComparison.Ordinal))
+            return true;
+        try
+        {
+            return AppSettingsFile.Read()["familyEnabled"]?.GetValue<bool>() == true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Starts the family hub when enabled: firewall rule (TCP 47800, private profile), the sync
+    /// host (Kestrel) and the LAN discovery beacon. Runs off the UI thread; a failure surfaces as
+    /// a tray balloon and never blocks app startup.
+    /// </summary>
+    private void StartFamilyIfEnabled()
+    {
+        if (!FamilyEnabled()) return;
+        // The family library logs to its own sink (kept Core-independent) — route it into the app log.
+        HubLog.Write = s => EngineLog.Write($"family: {s}");
+        string familyDbPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OutboundWin", "family.db");
+        Task.Run(async () =>
+        {
+            try
+            {
+                if (!FamilyFirewall.EnsureInboundRule())
+                    EngineLog.Write("family: firewall rule not in place (needs elevation) — hub reachable on this PC only");
+                _familyDb = new FamilyDb(familyDbPath);
+                _familyHost = new FamilySyncHost(_familyDb);
+                await _familyHost.StartAsync();
+                _familyMdns = new MdnsAdvertiser();
+                _familyMdns.Start();
+                EngineLog.Write($"family: hub up — sync TCP {FamilySyncHost.DefaultPort}, discovery UDP {MdnsAdvertiser.DefaultPort}");
+                Dispatcher.BeginInvoke(() =>
+                {
+                    ((App)Application.Current).Tray?.ShowNotification("OutGate Family",
+                        $"Family hub listening on port {FamilySyncHost.DefaultPort} (private networks only).",
+                        H.NotifyIcon.Core.NotificationIcon.Info);
+                    UpdateStatus();
+                });
+            }
+            catch (Exception ex)
+            {
+                EngineLog.Write($"family: hub failed to start: {ex.Message}");
+                Dispatcher.BeginInvoke(() =>
+                    ((App)Application.Current).Tray?.ShowNotification("OutGate Family",
+                        $"Hub failed to start: {ex.Message}", H.NotifyIcon.Core.NotificationIcon.Error));
+            }
+        });
     }
 
     // ---------- Settings page ----------

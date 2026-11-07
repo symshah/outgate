@@ -22,11 +22,13 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ---
 
-### 3.2 Sync host — PARTIAL (core DONE + tested: hello registers device, pushes policy, idempotent; mDNS/firewall/tray wiring remain)
+### 3.2 Sync host — DONE (2026-11-07: sync host + mDNS beacon + firewall rule + tray wiring; build clean, 18/18 Family tests)
 - NEW `src/Outbound.Family/FamilySyncHost.cs`: Kestrel (slim host) WebSocket at `/sync`, port 47800. Handles `hello` → idempotent device registration by `agent_id` (migration 002 added unique agent_id column), DPAPI-encrypts pub_key, replies `hello` (+ device_id, policy_version, ok), pushes latest policy snapshot (looked up by ASSIGNED child per Claude consult #6 — assigned_child_id), then pending commands (marked sent). Unknown/bad messages ack(false) — never hang the agent. `HubLog` sink keeps the lib free of Outbound.Core (consult #6).
-- NEW `Migrations/002_agent_id.sql` + `DeviceRepository.GetByAgentId/SetAgentId`.
-- NEW `tests/Outbound.Family.Tests/SyncHostTests.cs`: real ClientWebSocket against a real host — hello→device+policy received, repeated-hello registers once, unknown msg ack(false). **14/14 Family tests + 129/129 existing pass.**
-- REMAINING for 3.2 done-state: `MdnsAdvertiser` (UDP 5353 `_outgate._tcp.local`), `FamilyFirewall` (netsh allow TCP 47800 Private profile only), and tray host wiring in `MainWindow` ctor gated by settings `family.enabled` / `OUTBOUND_FAMILY=1` (existing behaviour unchanged). Start there next session.
+- Kestrel now `ListenAnyIP(47800)` (was `ListenLocalhost`) — LAN children can reach the hub; inbound reachability is gated by the private-profile firewall rule.
+- NEW `MdnsAdvertiser.cs`: LAN discovery beacon on UDP **47801** (JSON line per datagram: `{"t":"outgate.family.hub","v":1,"port":47800,"host":"<machine>"}`, 10 s interval; any datagram = query → answered with the beacon payload). Separate broadcast/listen tasks (one UdpClient, no receive race). Custom 47801 JSON instead of real mDNS/5353 `_outgate._tcp.local` — no DNSSD dep, trivially readable by the agent.
+- NEW `FamilyFirewall.cs`: `netsh advfirewall` rule "OutGate Family Hub" — inbound TCP 47800, **profile=private only**. No rule needed for UDP 47801 (agent sends to hub; the reply is an outbound response). All methods bool-returning, non-throwing, `HubLog`-logged; app already runs elevated for its firewall role.
+- Tray wiring in `MainWindow`: ctor calls `StartFamilyIfEnabled()` — gate = settings `familyEnabled` or env `OUTBOUND_FAMILY=1`; off-UI-thread start of firewall rule + sync host + beacon; success/failure tray balloon; status bar shows `· family:47800` when running; Closing disposes beacon/host/db. `Outbound.App` now references `Outbound.Family`.
+- Tests: NEW `MdnsAdvertiserTests.cs` (live query→answer on ephemeral port asserts t/port/host; beacon payload shape; port constants) + `FamilyFirewallTests.cs` (netsh command is inbound TCP 47800 private-only). `dotnet test`: **18/18 Family tests pass**, full solution build clean.
 
 ### 3.1 Outbound.Family library + family.db — DONE (Claude consult #6 design; acceptance bar met: 11/11 new + 129/129 existing tests pass)
 - NEW `src/Outbound.Family/` (net8.0-windows, Microsoft.Data.Sqlite 10.0.14 + ProtectedData) + `tests/Outbound.Family.Tests/` (xunit, temp-file DB per test — NOT :memory:, so WAL/migrations run like production). Added to Outbound.sln.

@@ -49,6 +49,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Outbound.Core\Outbound.Core.csproj" />
+    <!-- 3.2 OutGate Family: sync host + LAN discovery, embedded in the tray app -->
+    <ProjectReference Include="..\Outbound.Family\Outbound.Family.csproj" />
   </ItemGroup>
 
 </Project>

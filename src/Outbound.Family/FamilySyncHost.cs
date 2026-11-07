@@ -45,7 +45,10 @@ public sealed class FamilySyncHost : IAsyncDisposable
     public async Task StartAsync(CancellationToken ct = default)
     {
         var builder = WebApplication.CreateSlimBuilder();
-        builder.WebHost.ConfigureKestrel(o => o.ListenLocalhost(_port)); // LAN agents first reach via mDNS->LAN IP; loopback for the tray's own client
+        // Listen on ALL interfaces (not just loopback): child devices on other PCs/phones reach
+        // the hub via its LAN address (discovered by mDNS beacon, 47801). Inbound reachability is
+        // gated by the private-profile firewall rule (FamilyFirewall, TCP 47800).
+        builder.WebHost.ConfigureKestrel(o => o.ListenAnyIP(_port));
         _app = builder.Build();
         _app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30) });
         _app.Map("/sync", HandleSync);
