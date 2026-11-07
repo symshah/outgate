@@ -45,6 +45,7 @@ class PacketForwarder(
         private const val BUF_SIZE = 65536
         private const val MAX_SESSIONS = 256
         private const val TCP_READ_MAX = 4096
+        private const val TCP_MSS = 1360 // well under 1500 MTU - 40 hdr
         private const val SESSION_IDLE_SECS = 30
         private val BLACKHOLED_UDP_PORTS = setOf(443, 853) // QUIC + DoQ
         private const val DOT_PORT = 853 // DoT runs TCP 853 -> RST
@@ -76,19 +77,40 @@ class PacketForwarder(
     @Volatile private var running = true
 
     override fun run() {
+        Log.i(TAG, "forwarder thread started")
         val buf = ByteArray(BUF_SIZE)
         while (running) {
             val n = try {
                 Os.read(tun, buf, 0, BUF_SIZE)
+            } catch (e: android.system.ErrnoException) {
+                if (e.errno == 11 /* EAGAIN */) continue // no packet yet
+                Log.e(TAG, "tun read failed (thread exiting): $e", e)
+                break
             } catch (e: Exception) {
+                Log.e(TAG, "tun read failed (thread exiting): $e", e)
                 break
             }
-            if (n <= 0) continue
+            if (n < 0) continue
+            if (n == 0) {
+                Log.e(TAG, "tun read returned 0 (thread exiting)")
+                break
+            }
             dispatch(buf, n)
         }
+        Log.i(TAG, "forwarder thread exited")
     }
 
     private val tunOut = FileOutputStream(tun).channel
+
+    init {
+        // tun fd comes back non-blocking from VpnManagerService (it polls with
+        // epoll); the read loop wants blocking semantics, so clear O_NONBLOCK.
+        // F_GETFL=3, F_SETFL=4, O_NONBLOCK=0x800 (Bionic values).
+        runCatching {
+            val flags = Os.fcntlInt(tun, 3 /* F_GETFL */, 0)
+            Os.fcntlInt(tun, 4 /* F_SETFL */, flags and 0x800.inv())
+        }.onFailure { Log.w(TAG, "fcntl clear O_NONBLOCK failed: $it") }
+    }
 
     fun shutdown() {
         running = false
@@ -118,7 +140,6 @@ class PacketForwarder(
         if (l4.size < 2) return
         val srcPort = shortOf(l4, 0)
         val dstPort = shortOf(l4, 2)
-
         when (proto) {
             17 -> {
                 when (dstPort) {
@@ -143,7 +164,7 @@ class PacketForwarder(
                     rstCount.incrementAndGet()
                     val seq = intOf(l4, 4)
                     writeTun(buildTcp(longToIp(dstIp), dstPort, longToIp(srcIp), srcPort,
-                        0, (seq + 1) and 0xFFFFFFFFL, 0x04, ByteArray(0)))
+                        0, (seq + 1) and 0xFFFFFFFFL, 0x14 /* RST|ACK */, ByteArray(0)))
                     return
                 }
                 getOrCreate(SessionKey(srcIp, srcPort, dstIp, dstPort, 6)) {
@@ -279,10 +300,14 @@ class PacketForwarder(
         @Volatile private var appAcked = 0L
         @Volatile private var srvSeq = 0L
         @Volatile private var finSent = false
+        private val connectDone = java.util.concurrent.CountDownLatch(1)
 
         override fun run() {
             val sock = Socket()
-            vpn.protect(sock) // keep relay traffic OUT of the tunnel
+            // An unconnected Socket() has no fd yet; bind to create it, otherwise
+            // protect() silently fails and the relay loops back into the tunnel.
+            sock.bind(null)
+            if (!vpn.protect(sock)) Log.e(TAG, "protect(tcp socket) FAILED")
             socket = sock
             val outThread = thread(start = true, name = "tcp-out") { pumpOutbound(sock) }
             pumpInbound(sock)
@@ -305,11 +330,14 @@ class PacketForwarder(
                     } ?: break
                     if (pkt.size < 20) continue
                     val seq = intOf(pkt, 4)
-                    val off = (pkt[12].toInt() ushr 2) * 4
+                    // TCP data offset = high nibble of byte 12, in 32-bit words.
+                    val off = ((pkt[12].toInt() and 0xF0) ushr 2)
+                    if (off < 20 || off > pkt.size) continue // malformed header
                     val flags = pkt[13].toInt() and 0xFF
                     val payload = if (off < pkt.size) pkt.copyOfRange(off, pkt.size) else ByteArray(0)
 
                     when {
+                        flags and 0x02 != 0 && synSeen -> { /* retransmitted SYN: ignore */ }
                         flags and 0x02 != 0 && payload.isEmpty() -> {
                             // App SYN: fake the handshake toward the app.
                             val appIsn = (seq + 1) and 0xFFFFFFFFL
@@ -321,7 +349,9 @@ class PacketForwarder(
                             thread(start = true, name = "tcp-connect") {
                                 try {
                                     sock.connect(InetSocketAddress(InetAddress.getByAddress(longToIp(srvIp)), srvPort), 10_000)
+                                    connectDone.countDown()
                                 } catch (e: Exception) {
+                                    connectDone.countDown()
                                     Log.d(TAG, "tcp connect to :$srvPort failed: ${e.message}")
                                     runCatching {
                                         if (!finSent) {
@@ -334,30 +364,42 @@ class PacketForwarder(
                                 }
                             }
                         }
-                        synSeen && payload.isNotEmpty() -> {
-                            try {
-                                sock.getOutputStream().write(payload)
-                                appAcked = (appAcked + payload.size) and 0xFFFFFFFFL
-                            } catch (e: Exception) {
-                                sock.close()
-                                break
-                            }
-                        }
-                        flags and 0x01 != 0 -> runCatching { sock.shutdownOutput() } // FIN
-                        flags and 0x04 != 0 -> {
+                        flags and 0x04 != 0 -> { // RST
                             sock.close()
                             break
+                        }
+                        synSeen && (payload.isNotEmpty() || flags and 0x01 != 0) -> {
+                            if (seq != appAcked) {
+                                sendAck() // retransmit / out-of-order: dup-ACK, drop
+                            } else {
+                                try {
+                                    if (payload.isNotEmpty()) {
+                                        connectDone.await(15, TimeUnit.SECONDS)
+                                        sock.getOutputStream().write(payload)
+                                        appAcked = (appAcked + payload.size) and 0xFFFFFFFFL
+                                    }
+                                    if (flags and 0x01 != 0) { // FIN consumes one seq
+                                        appAcked = (appAcked + 1) and 0xFFFFFFFFL
+                                        runCatching { sock.shutdownOutput() }
+                                    }
+                                    sendAck()
+                                } catch (e: Exception) {
+                                    sock.close()
+                                    break
+                                }
+                            }
                         }
                         // Pure ACKs: the real socket's kernel handles its own ACKs.
                     }
                 }
             } catch (e: Exception) {
-                Log.d(TAG, "tcp inbound pump ended: ${e.message}")
+                Log.w(TAG, "tcp inbound pump ended: $e", e)
             }
         }
 
         private fun pumpOutbound(sock: Socket) {
             try {
+                connectDone.await(15, TimeUnit.SECONDS)
                 val inStream = sock.getInputStream()
                 val buf = ByteArray(TCP_READ_MAX)
                 while (true) {
@@ -367,12 +409,24 @@ class PacketForwarder(
                         break
                     }
                     if (n == 0) continue
-                    val seg = buildTcp(longToIp(srvIp), srvPort, longToIp(appIp), appPort, srvSeq, appAcked, 0x10, buf.copyOfRange(0, n))
-                    srvSeq = (srvSeq + n) and 0xFFFFFFFFL
-                    writeTun(seg)
+                    // Split into MSS-sized segments so packets never exceed the tun MTU.
+                    var o = 0
+                    while (o < n) {
+                        val c = minOf(TCP_MSS, n - o)
+                        val seg = buildTcp(longToIp(srvIp), srvPort, longToIp(appIp), appPort, srvSeq, appAcked, 0x10, buf.copyOfRange(o, o + c))
+                        srvSeq = (srvSeq + c) and 0xFFFFFFFFL
+                        writeTun(seg)
+                        o += c
+                    }
                 }
             } catch (e: Exception) {
                 sendFin()
+            }
+        }
+
+        private fun sendAck() {
+            runCatching {
+                writeTun(buildTcp(longToIp(srvIp), srvPort, longToIp(appIp), appPort, srvSeq, appAcked, 0x10, ByteArray(0)))
             }
         }
 
@@ -423,7 +477,7 @@ class PacketForwarder(
         writeShort(pseudo, 10, udpLen)
         val s = cksum(pkt, 20, udpLen, pseudo)
         writeShort(pkt, 26, if (s == 0) 0xFFFF else s)
-        writeShort(pkt, 16, cksum(pkt, 0, 20))
+        writeShort(pkt, 10, cksum(pkt, 0, 20)) // IPv4 header checksum lives at byte 10
         return pkt
     }
 
@@ -460,7 +514,7 @@ class PacketForwarder(
         pseudo[9] = 6
         writeShort(pseudo, 10, tcpLen)
         writeShort(pkt, 36, cksum(pkt, 20, tcpLen, pseudo))
-        writeShort(pkt, 16, cksum(pkt, 0, 20))
+        writeShort(pkt, 10, cksum(pkt, 0, 20)) // IPv4 header checksum lives at byte 10
         return pkt
     }
 
@@ -472,9 +526,14 @@ class PacketForwarder(
             sum += ((data[i].toLong() and 0xFF) shl 8) or (data[i + 1].toLong() and 0xFF)
             i += 2
         }
-        if (i < end) sum += data[i].toLong() and 0xFF
+        if (i < end) sum += (data[i].toLong() and 0xFF) shl 8 // odd tail byte is padded low
         if (pseudo != null) {
-            for (j in pseudo.indices) sum += pseudo[j].toLong() and 0xFF
+            // Pseudo-header must be summed as big-endian 16-bit words, like the data.
+            var j = 0
+            while (j + 1 < pseudo.size) {
+                sum += ((pseudo[j].toLong() and 0xFF) shl 8) or (pseudo[j + 1].toLong() and 0xFF)
+                j += 2
+            }
         }
         while (sum ushr 16 != 0L) sum = (sum and 0xFFFF) + (sum ushr 16)
         return (sum.inv() and 0xFFFF).toInt()
