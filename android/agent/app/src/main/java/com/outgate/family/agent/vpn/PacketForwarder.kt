@@ -1,7 +1,10 @@
 package com.outgate.family.agent.vpn
 
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import android.net.VpnService
 import android.system.Os
+import com.outgate.family.agent.model.PolicyStore
 import android.util.Log
 import java.io.FileDescriptor
 import java.io.FileOutputStream
@@ -72,33 +75,45 @@ class PacketForwarder(
     private val v6Dropped = AtomicInteger(0)
     private val dnsCount = AtomicInteger(0)
     private val ipId = AtomicInteger(0)
-    private val tunLock = Any()
+        private val tunLock = Any()
+        // Task 1.3: per-5-tuple owner-uid cache. Resolved once on a new flow, never per packet.
+        private val uidCache = ConcurrentHashMap<SessionKey, Int>()
+        private val blockedDrop = AtomicInteger(0)
 
-    @Volatile private var running = true
+        @Volatile private var running = true
 
-    override fun run() {
-        Log.i(TAG, "forwarder thread started")
-        val buf = ByteArray(BUF_SIZE)
-        while (running) {
-            val n = try {
-                Os.read(tun, buf, 0, BUF_SIZE)
-            } catch (e: android.system.ErrnoException) {
-                if (e.errno == 11 /* EAGAIN */) continue // no packet yet
-                Log.e(TAG, "tun read failed (thread exiting): $e", e)
-                break
-            } catch (e: Exception) {
-                Log.e(TAG, "tun read failed (thread exiting): $e", e)
-                break
-            }
-            if (n < 0) continue
-            if (n == 0) {
-                Log.e(TAG, "tun read returned 0 (thread exiting)")
-                break
-            }
-            dispatch(buf, n)
-        }
-        Log.i(TAG, "forwarder thread exited")
-    }
+            override fun run() {
+                            Log.i(TAG, "forwarder thread started")
+                            val buf = ByteArray(BUF_SIZE)
+                            // Blocking read. The TUN fd is blocking (cleared O_NONBLOCK in init); with no
+                            // packet it parks on Os.read. Shutdown closes the tun ParcelFileDescriptor from
+                            // the service, which makes this read return EBADF -> clean exit. (Os.poll/pollfd
+                            // are stripped from the public android.jar, so fd-close is the interrupt path.)
+                            while (running) {
+                                val n = try {
+                                    Os.read(tun, buf, 0, BUF_SIZE)
+                                } catch (e: android.system.ErrnoException) {
+                                    when (e.errno) {
+                                        11 /* EAGAIN */ -> continue // no packet yet
+                                        9 /* EBADF */ -> break // tun fd closed (shutdown) -> clean exit
+                                        else -> {
+                                            Log.e(TAG, "tun read failed (thread exiting): $e", e)
+                                            break
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    Log.e(TAG, "tun read failed (thread exiting): $e", e)
+                                    break
+                                }
+                                if (n < 0) continue
+                                if (n == 0) {
+                                    Log.e(TAG, "tun read returned 0 (thread exiting)")
+                                    break
+                                }
+                                dispatch(buf, n)
+                            }
+                            Log.i(TAG, "forwarder thread exited")
+                        }
 
     private val tunOut = FileOutputStream(tun).channel
 
@@ -153,9 +168,16 @@ class PacketForwarder(
                         }?.inbox?.put(l4)
                     }
                     in BLACKHOLED_UDP_PORTS -> blackholed.incrementAndGet()
-                    else -> getOrCreate(SessionKey(srcIp, srcPort, dstIp, dstPort, 17)) {
-                        UdpSession(srcIp, srcPort, dstIp, dstPort)
-                    }?.inbox?.put(l4)
+                                        else -> {
+                                            val key = SessionKey(srcIp, srcPort, dstIp, dstPort, 17)
+                                            if (isBlockedFlow(key, 17, srcIp, srcPort, dstIp, dstPort)) {
+                                                blockedDrop.incrementAndGet() // silent UDP drop
+                                            } else {
+                                                getOrCreate(key) {
+                                                    UdpSession(srcIp, srcPort, dstIp, dstPort)
+                                                }?.inbox?.put(l4)
+                                            }
+                                        }
                 }
             }
             6 -> {
@@ -167,11 +189,61 @@ class PacketForwarder(
                         0, (seq + 1) and 0xFFFFFFFFL, 0x14 /* RST|ACK */, ByteArray(0)))
                     return
                 }
-                getOrCreate(SessionKey(srcIp, srcPort, dstIp, dstPort, 6)) {
-                    TcpSession(srcIp, srcPort, dstIp, dstPort)
-                }?.inbox?.put(l4)
-            }
-            // ICMP and everything else: drop (PoC).
+                val key = SessionKey(srcIp, srcPort, dstIp, dstPort, 6)
+                                if (isBlockedFlow(key, 6, srcIp, srcPort, dstIp, dstPort)) {
+                                    // Blocked app: RST the connection instead of relaying it.
+                                    blockedDrop.incrementAndGet()
+                                    val seq = intOf(l4, 4)
+                                    writeTun(buildTcp(longToIp(dstIp), dstPort, longToIp(srcIp), srcPort,
+                                        0, (seq + 1) and 0xFFFFFFFFL, 0x14 /* RST|ACK */, ByteArray(0)))
+                                } else {
+                                    getOrCreate(key) {
+                                        TcpSession(srcIp, srcPort, dstIp, dstPort)
+                                    }?.inbox?.put(l4)
+                                }
+                            }
+                            // ICMP and everything else: drop (PoC).
+        }
+    }
+
+    /**
+     * Lite-mode UID drop. Resolve the app owning this flow once (cache per 5-tuple), then ask
+     * the policy whether that app is Blocked. Returns true when the flow is blocked (caller
+     * decides RST vs silent drop). Enforcement is skipped entirely while paused.
+     */
+    private fun isBlockedFlow(
+        key: SessionKey,
+        proto: Int,
+        srcIp: Long, srcPort: Int,
+        dstIp: Long, dstPort: Int,
+    ): Boolean {
+        if (PolicyStore.enforcementPaused.get()) return false
+        val uid = uidCache.computeIfAbsent(key) {
+            resolveOwnerUid(proto, srcIp, srcPort, dstIp, dstPort)
+        }
+        if (uid <= 0) return false // system/unknown owner is never a blocked app
+        val pm = vpn.packageManager
+        val pkgs = try {
+            pm.getPackagesForUid(uid)?.toList() ?: emptyList()
+        } catch (e: Exception) {
+            emptyList()
+        }
+        return pkgs.any { PolicyStore.isBlocked(it) }
+    }
+
+    private fun resolveOwnerUid(
+        proto: Int, srcIp: Long, srcPort: Int, dstIp: Long, dstPort: Int,
+    ): Int {
+        return try {
+            val cm = vpn.getSystemService(ConnectivityManager::class.java)
+                ?: return -1
+            cm.getConnectionOwnerUid(
+                proto,
+                InetSocketAddress(InetAddress.getByAddress(longToIp(srcIp)), srcPort),
+                InetSocketAddress(InetAddress.getByAddress(longToIp(dstIp)), dstPort),
+            )
+        } catch (e: Exception) {
+            -1
         }
     }
 

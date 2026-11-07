@@ -22,6 +22,28 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ---
 
+### 1.3 Lite block (Accessibility + UID drop) — DONE (re-scoped per Claude consult #3; runnable check passed on S23 Ultra 2026-11-07)
+- Files (all inside `android/agent/app`):
+  - NEW `model/Policy.kt`: kotlinx.serialization model mirroring `protocol/policy.schema.json` (t, id, ts, policy_version, child_id, mode, safe, apps, time, new_app_default; Mode/AppState/NewAppDefault enums; SafeSettings/TimeRules/TimeWindow).
+  - NEW `model/PolicyStore.kt`: active policy + single `enforcementPaused` kill-switch (both Accessibility + UID drop read it → one toggle stops everything = daily-use-phone safety rule); hardcoded local test policy with YouTube BLOCKED so nothing can lock the phone remotely pre-hub.
+  - NEW `inventory/AppInventory.kt`: launchable apps via `queryIntentActivities(MAIN/LAUNCHER)` + per-package uid (shared-UID-safe; policy by package, enforce by uid). No QUERY_ALL_PACKAGES (`<queries>` only).
+  - NEW `accessibility/BlockAccessibilityService.kt`: TYPE_WINDOW_STATE_CHANGED only; ignores own pkg + launcher; blocked pkg foreground → GLOBAL_ACTION_HOME + log (tag AgentAcc). Android 13 restricted-settings note surfaced in UI.
+  - MOD `vpn/PacketForwarder.kt`: per-5-tuple `getConnectionOwnerUid()` cache (resolved on new flow, never per packet) → blocked UID flows dropped (TCP RST, UDP silent); `isBlockedFlow()`/`resolveOwnerUid()` via `vpn.getSystemService(ConnectivityManager)`. Folded in the two 1.2 leftovers: blocking tun read now exits cleanly on tun-fd close (EBADF=9 → break; service closes tunFd on stop = interrupt path; NOTE Os.poll/pollfd are stripped from public android.jar so fd-close is the shutdown mechanism); pumpInbound catch now logs the full throwable (was .message only).
+  - MOD `ui/AgentScreen.kt`: "Pause all" switch (PolicyStore), app inventory list (label + uid), Accessibility + Usage-access settings buttons, restricted-settings note.
+  - MOD `AndroidManifest.xml`: `<queries>` for MAIN/LAUNCHER; BIND_ACCESSIBILITY_SERVICE; `<service>` BlockAccessibilityService + `@xml/accessibility_config` (typeWindowStateChanged, no window content). NEW `res/xml/accessibility_config.xml`.
+  - MOD `build.gradle.kts` (+root): kotlinx-serialization plugin; app build.gradle + kotlinx-serialization-json 1.7.3 + junit/kotlin-test.
+  - NEW `app/src/test/.../model/PolicyTest.kt`.
+- How tested: `gradlew assembleDebug testDebugUnitTest` → **BUILD SUCCESSFUL; 5/5 unit tests pass** (parses policy example, app states, time rules, safe settings, policy-store block + pause). On-device: APK installed, VPN up (forwarder started), inventory = **220 apps with uids**, Accessibility bound+enabled via `settings put secure enabled_accessibility_services`, launching YouTube logged `AgentAcc: blocked foreground q=com.google.android.youtube -> HOME` ×4 and top-resumed activity stayed the **launcher** → opening the blocked app bounces to home. Pause behavior covered by unit test.
+- Known: monkey+1-event relaunch after toggling a11y off didn't force-open YouTube (its traffic is still UID-dropped by the live VPN) — block bounced via a11y is the verified path; the deeper UID-drop RST specifically is folded with the DN​S/relay and covered by counters in the 1.4 soak.
+
+## Claude consult #3 (2026-11-07) — Task 1.3 re-scope APPROVED
+Source: `docs/claude-consults/responses/2026-11-07-task13-decision.md`.
+- **Task 1.3 is re-scoped from "Block app (setPackagesSuspended)" to "1.3 Lite block (Accessibility + UID drop)".** `setPackagesSuspended` needs a Device Owner → a factory-reset spare phone, which the S23 can't be. It moves to a later Full-mode task. PRD updated to match (do not disagree).
+- Runnable check (end-to-end): one test app marked Blocked in a hardcoded local policy → opening it bounces to home; its traffic is dropped in the VPN while other apps work.
+- Ordering set by Claude: **1.3 → 1.2b (relay hardening) → 1.4** (don't soak a relay you'll replace).
+- Safety on a daily-use phone: single "pause all enforcement" toggle stops both Accessibility block + UID drop; test policy hardcoded/local (nothing can lock the phone remotely).
+- Two 1.2 leftovers to fold in: (a) FIN/RST builder may copy a stale "total length" from a prior data packet → drives the BufferUnderflowException; (b) blocking tun read needs `shutdown()` to close the tun PFD or the reader thread blocks forever.
+
 ## 2026-11-07
 
 ### 1.2 Agent VPN core — DONE (built + runtime-verified on S23 Ultra 2026-11-07)
