@@ -22,6 +22,11 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ---
 
+### SOAK FINDING (1.2b soak, 2026-11-07) — pause kill-switch did not survive restart — FIXED
+- During the stress soak the hardcoded test app (YouTube) appeared to "stall". Root cause: a reinstall for the 1.2b build restarted the app process and reset the in-memory `enforcementPaused` flag to false → YouTube got silently re-blocked (VPN UID-drop). Not a relay stall: example/google/youtube all load instantly (0.35–0.83s) through the tunnel when pause is set.
+- Fix: `PolicyStore` persistence — pause now stored in SharedPreferences, loaded in `MainActivity.onCreate` (`PolicyStore.init`), written via `setPaused()`. Verified: pause ON → force-stop → relaunch → YouTube still reaches network through VPN (302) → kill-switch now survives restarts. Safety rule restored.
+- Soak run was truncated at ~10 min by the reinstall (old process killed). Relay thread/mem data collected clean to that point (threads 96–327 with load = session churn; memory stable); needs a clean full re-run to certify the 30-min check.
+
 ### 1.2b-lite relay hardening — DONE (commits 3090c71, 42920e8)
 - Single tun writer (1 bounded queue, 512, drained by one thread, fresh ByteBuffer per packet) — removes the shared-buffer race behind the BufferUnderflowException; queue-full dropped packets counted+logged (TCP retransmits recover).
 - MAX_SESSIONS overflow now LRU-evicts the idle-most session (RST toward app for TCP) instead of refusing new flows; sessions stamp lastSeen per feed.

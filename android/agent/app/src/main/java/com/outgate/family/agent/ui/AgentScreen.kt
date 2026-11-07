@@ -95,7 +95,7 @@ fun AgentScreen() {
                     checked = paused,
                     onCheckedChange = {
                         paused = it
-                        PolicyStore.enforcementPaused.set(it)
+                        PolicyStore.setPaused(it) // persists the kill-switch across restarts
                     }
                 )
             }
