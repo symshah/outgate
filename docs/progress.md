@@ -23,10 +23,11 @@ Branch: `family` (from `ui/modern-indigo-style`).
 - SDK: using existing Android Studio SDK at `C:\Users\THE M\AppData\Local\Android\Sdk` (API 36, build-tools 36.0.0, platform-tools adb 1.0.41) per user — download of a second SDK to `G:\android\sdk` was aborted.
 - REMAINING: user to connect the spare test phone with USB debugging so `adb devices` lists it (needed for 1.1's install check).
 
-### 1.1 Agent scaffold — IN PROGRESS (building)
-- Files (all new): `android/agent/{settings,build}.gradle.kts`, `gradle.properties`, `.gitignore`, `app/build.gradle.kts`, `app/proguard-rules.pro`, `app/src/main/AndroidManifest.xml`, `MainActivity.kt`, `ui/AgentScreen.kt`, `res/values/{strings,themes}.xml`
+### 1.1 Agent scaffold — DONE (build verified; install pending phone)
+- Files (all new): `android/agent/{settings,build}.gradle.kts`, `gradle.properties`, `.gitignore`, `gradlew`/`gradlew.bat` + `gradle/wrapper/`, `app/build.gradle.kts`, `app/proguard-rules.pro`, `app/src/main/AndroidManifest.xml`, `MainActivity.kt`, `ui/AgentScreen.kt`, `res/values/{strings,themes}.xml`
 - Package `com.outgate.family.agent`, minSdk 29, compile/target 36, Compose (BOM 2025.05.01), AGP 8.9.2, Kotlin 2.1.21, Gradle 8.11.1 wrapper.
-- Check: `gradlew assembleDebug` → APK, then `adb install` on test phone.
+- Check: `gradlew.bat assembleDebug` → **BUILD SUCCESSFUL (1m 6s), app-debug.apk (25.6MB)**. Install step pending — test phone not yet connected (`adb devices` empty).
+- Env note: builds need `JAVA_HOME=G:\tools\jdk17\jdk-17.0.21+9` + `ANDROID_HOME=C:\Users\THE M\AppData\Local\Android\Sdk` (user's Android Studio SDK, API 36).
 
 ### 0.1 Map OutGate — DONE
 - Files: `docs/outgate-map.md` (new), `docs/PRD.md` (new — converted from "Outbound Family — PRD v1.docx")
