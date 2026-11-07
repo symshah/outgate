@@ -22,6 +22,16 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ---
 
+### 3.1 Outbound.Family library + family.db — DONE (Claude consult #6 design; acceptance bar met: 11/11 new + 129/129 existing tests pass)
+- NEW `src/Outbound.Family/` (net8.0-windows, Microsoft.Data.Sqlite 10.0.14 + ProtectedData) + `tests/Outbound.Family.Tests/` (xunit, temp-file DB per test — NOT :memory:, so WAL/migrations run like production). Added to Outbound.sln.
+- `FamilyDb`: WAL once, `foreign_keys=ON` + `busy_timeout=5000` per connection; `PRAGMA user_version`-driven ordered migrations from embedded resources (Migrations/001_init.sql) in one transaction per version.
+- Tables exactly per PRD Data model + Claude's redraws: family, child, device (assigned_child_id, applied_policy_version, last_seen_at, timezone + DPAPI-wrapped device_key_pub), app (device_id+package unique), **policy_snapshot append-only** (global AUTOINCREMENT version, json, sha256, created_at — "publish" compiles editable model), schedule, limit_row, usage_daily/domain_daily (PK device_id+local_date+package/domain, upserts), **event with UNIQUE(device_id, agent_event_id) dedup**, request (pending/approved/denied/expired; separate from standing rules), command (UUID command_id, queued/sent/acked, attempts).
+- Repos: Devices, Events (ON CONFLICT DO NOTHING dedup + prune), Policies (children, app states, snapshots, schedule/limit), Requests (resolve-only-when-pending), Commands (insert-or-ignore + ack), Usage (accumulating upserts + prune). `Secrets` DPAPI helper.
+- Conventions: instants = UTC unix millis INTEGER; local dates = TEXT YYYY-MM-DD in device tz (tz on device row).
+- Test runs: `dotnet test Outbound.sln` → Family 11/11, existing Outbound.Tests 129/129.
+- Known gap (Claude): family.db lives per-user (configurable path); if hub moves to a service/elevated later, relocate to %ProgramData%+ACL. DPAPI secrets already in place.
+- Agent follow-up from consult #6 done in this commit too: Room outbox v1→v2 migration added `eventId` UUID (hub dedup), verified on-device (old events survived as '', new events carry UUID).
+
 ### 2.4 Child UI panel — DONE (Phase 2 complete)
 - ui/AgentScreen additions: "What my parents can see" (policy summary, new_app_default), blocked-app list from the active policy, remaining-today from UsageStats foreground vs `daily_minutes` (Refresh button), **Request more time** button → durable `request_more_time` event to the Room outbox (parent approves on the hub), Grant-usage shortcut.
 - On-device verified: panel renders ("Blocked apps: none", "no daily limit" under the v9 test policy); tapping Request queued `(2, request_more_time, ..., {"minutes":30})` in outbox.db.
