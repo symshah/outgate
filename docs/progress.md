@@ -26,14 +26,27 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ### 1.2 Agent VPN core — CODE COMPLETE, BUILD GREEN (runtime check pending test phone)
 - Files (all new/changed inside `android/agent/app` only, per approved boundary):
-  - NEW `vpn/AgentVpnService.kt` (93 lines): VpnService; 10.8.0.1/32 + default route 0.0.0.0/0 + MTU 1280 + `addDnsServer("127.0.0.1")` (all DNS forced into the app); tun fd → PacketForwarder; service protected.
-  - NEW `vpn/PacketForwarder.kt` (453 lines): userspace IPv4 relay off the tun fd — UDP :53 proxied to 1.1.1.1 (DNS hits the app, responses written back to tun); UDP :443 + :853 blackholed (QUIC + DoT kill); other UDP relayed; TCP relayed via real Sockets with handshake faked toward the tun; per-session threads, 5-tuple session map, idle timeout; `vpn.protect()` on every relay socket (instance method in API 36).
+  - NEW `vpn/AgentVpnService.kt`: VpnService; 10.8.0.1/32 + `fd00:8::1/128`, default routes 0.0.0.0/0 + `::/0`, MTU 1280, `addDnsServer("10.8.0.2")` (virtual IP → all DNS forced into the app); tun fd → PacketForwarder; service protected.
+  - NEW `vpn/PacketForwarder.kt`: userspace IPv4 relay off the tun fd — UDP :53 proxied to 1.1.1.1 and **answered as the queried address** (`DnsSession`; catches hardcoded 8.8.8.8); UDP :443 (QUIC) + :853 (DoQ) blackholed; **TCP :853 (DoT) RSTed**; other UDP relayed; TCP relayed via real Sockets with handshake faked toward the tun; **IPv6 dropped (countered) so apps fall back to IPv4**; per-session threads, 5-tuple session map, idle timeout; `vpn.protect()` on every relay socket (instance method in API 36).
   - MOD `AndroidManifest.xml`: `android.permission.VPN_SERVICE` + `VpnService` declaration.
   - MOD `ui/AgentScreen.kt`: VPN start/stop toggle.
 - Check: `gradlew.bat assembleDebug` → **BUILD SUCCESSFUL, app-debug.apk (25.7MB)**.
 - Compile fixes vs scaffold: `android.vpn.VpnService` → `android.net.VpnService` (no `android.vpn` package exists); `Builder.addDns` → `addDnsServer`; static `VpnService.protect()` → instance call (API 36); `FileDescriptor.write` (nonexistent) → `FileOutputStream(fd).channel.write(ByteBuffer)`; `stop()` clashed with `Thread.stop()` → `shutdown()`; `val in` (Kotlin keyword) → `inStream`; `InetSocketAddress(longToIp,…)` → `InetSocketAddress(InetAddress.getByAddress(…), port)`.
-- REMAINING (task's runnable check): with VPN active — Chrome loads pages, DNS hits the app (logcat), QUIC/DoT blackholed, normal traffic relays. Needs the test phone connected (adb devices empty as of 0.3). Claude's guidance: keep this acceptance test narrow; the hand-rolled userspace TCP relay is the riskiest Phase-1 piece — consider a tun2socks/lwIP-style library before Phase 2.
-- Claude consult #2 sent 2026-11-07 (build green + device decision) — `docs/claude-consults/2026-11-07-task12-vpn-build-green.md`, reply in `responses/`.
+- **Claude consult #2 (2026-11-07) — decision: Option 1.** Stay "code complete, runtime check pending" (no emulator — it doesn't prove the relay); start the phone-independent slices of 1.3 (package inventory, policy model, Accessibility foreground detection). Claude also caught **3 bugs, all fixed the same day**:
+  1. `addDnsServer("127.0.0.1")` — loopback never enters the tun; DNS was dead. → virtual IP `10.8.0.2` reached via the `0.0.0.0/0` default route.
+  2. DoT is **TCP 853**, not UDP — UDP-853 blackhole only killed DoQ. → RST on TCP 853 (counted).
+  3. IPv6 bypassed the VPN entirely (no v6 route). → `fd00:8::1/128` + `::/0` route in, forwarder drops v6 (counted).
+  - Plus: DNS responses spoofed to the queried address so app kernels accept them.
+- **Known gap (logged)**: DoH over plain TCP 443 can't be port-blocked. Chrome's secure-DNS auto mode won't upgrade our non-provider resolver (10.8.0.2), but user-configured DoH (dns.google/dns.quad9.net) bypasses. Later task: IP/SNI blocklist of known DoH endpoints.
+- **eBPF removed from the plan** (unrooted apps can't load eBPF — Claude).
+- **New task 1.2b "relay hardening" (before Phase 2)**: (a) single-threaded NIO Selector loop; (b) tun2socks/lwIP library (Claude's pick if the 5-min soak shows stalls); (c) DNS-only VPN as fallback architecture. Per-connection-thread model stays only as the 1.2 test baseline.
+- REMAINING (task's runnable check): with VPN active — Chrome loads pages, DNS hits the app (logcat), QUIC blackholed, DoT RSTed, normal traffic relays. Needs the test phone connected (`adb devices` empty).
+- **On-device checklist** (run when a phone is attached):
+  1. `assembleDebug`, `adb install -r`, `adb logcat -s AgentVpn PacketForwarder`
+  2. VPN on → open Chrome: page loads; logcat shows DNS hitting the app
+  3. QUIC drop counter increments; YouTube plays via TCP fallback
+  4. Settings → Security → Private DNS → `dns.google`: TCP 853 RSTs in log, no silent bypass
+  5. 5-min soak: big download + video at the same time; no stalls, thread count sane → if it stalls, 1.2b goes straight to (b) tun2socks/lwIP
 
 ### 0.4 Protocol files — DONE
 - Files: `protocol/message.schema.json`, `protocol/policy.schema.json`, `protocol/messages.md`, `protocol/examples/{hello,policy,command,ack,events,apps,live,live_on,live_off,heartbeat}.json` (10 examples)

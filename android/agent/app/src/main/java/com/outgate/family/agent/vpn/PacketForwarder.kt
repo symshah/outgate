@@ -23,12 +23,13 @@ import kotlin.random.Random
  * Task 1.2 — userspace packet relay (PoC).
  *
  * Reads IPv4 packets from the VPN tun fd:
- *  - UDP :53  -> proxied to a real resolver (1.1.1.1) — proves DNS reaches the app
- *  - UDP :443 / :853 -> blackholed (QUIC + DoT kill)
+ *  - UDP :53  -> proxied to a real resolver (1.1.1.1), answered as the queried
+ *                address — proves DNS reaches the app (incl. hardcoded 8.8.8.8)
+ *  - UDP :443 (QUIC) / :853 (DoQ) -> blackholed
+ *  - TCP :853 (DoT) -> RSTed
  *  - UDP (else) -> relayed via DatagramSocket
- *  - TCP  -> relayed via real Sockets with handshaking faked to the app and
- *            seq/ack translation in both directions
- *  - IPv6 / ICMP / other -> dropped (PoC is IPv4-only)
+ *  - TCP (else) -> relayed via real Sockets with handshaking faked to the app
+ *  - IPv6 -> dropped (apps fall back to IPv4); ICMP / other -> dropped
  *
  * PoC simplifications (documented, to be revisited in Phase 2):
  *  - UDP is sequential request/response per session
@@ -45,7 +46,8 @@ class PacketForwarder(
         private const val MAX_SESSIONS = 256
         private const val TCP_READ_MAX = 4096
         private const val SESSION_IDLE_SECS = 30
-        private val BLACKHOLED_UDP_PORTS = setOf(443, 853)
+        private val BLACKHOLED_UDP_PORTS = setOf(443, 853) // QUIC + DoQ
+        private const val DOT_PORT = 853 // DoT runs TCP 853 -> RST
         private const val REAL_RESOLVER_IP = 0x01010101L // 1.1.1.1
         private const val REAL_RESOLVER_PORT = 53
     }
@@ -65,6 +67,8 @@ class PacketForwarder(
     private val sessions = ConcurrentHashMap<SessionKey, Session>()
     private val active = AtomicInteger(0)
     private val blackholed = AtomicInteger(0)
+    private val rstCount = AtomicInteger(0)
+    private val v6Dropped = AtomicInteger(0)
     private val dnsCount = AtomicInteger(0)
     private val ipId = AtomicInteger(0)
     private val tunLock = Any()
@@ -96,7 +100,12 @@ class PacketForwarder(
 
     private fun dispatch(pkt: ByteArray, len: Int) {
         if (len < 20) return
-        if ((pkt[0].toInt() ushr 4) != 4) return // IPv6: not routed, drop
+        val ver = pkt[0].toInt() ushr 4
+        if (ver == 6) {
+            v6Dropped.incrementAndGet()
+            return // no v6 support — drop so apps fall back to IPv4
+        }
+        if (ver != 4) return
 
         val ihl = (pkt[0].toInt() and 0x0F) * 4
         val totalLen = ((pkt[2].toInt() and 0xFF) shl 8) or (pkt[3].toInt() and 0xFF)
@@ -115,9 +124,11 @@ class PacketForwarder(
                 when (dstPort) {
                     53 -> {
                         dnsCount.incrementAndGet()
-                        // DNS reaches the app: proxy to the real resolver.
-                        getOrCreate(SessionKey(srcIp, srcPort, REAL_RESOLVER_IP, REAL_RESOLVER_PORT, 17)) {
-                            UdpSession(srcIp, srcPort, REAL_RESOLVER_IP, REAL_RESOLVER_PORT)
+                        // DNS reaches the app: proxy to the real resolver and
+                        // answer as the address the app queried (catches
+                        // hardcoded 8.8.8.8 too — the :53 match is destination-agnostic).
+                        getOrCreate(SessionKey(srcIp, srcPort, dstIp, dstPort, 17)) {
+                            DnsSession(srcIp, srcPort, dstIp, dstPort)
                         }?.inbox?.put(l4)
                     }
                     in BLACKHOLED_UDP_PORTS -> blackholed.incrementAndGet()
@@ -126,9 +137,19 @@ class PacketForwarder(
                     }?.inbox?.put(l4)
                 }
             }
-            6 -> getOrCreate(SessionKey(srcIp, srcPort, dstIp, dstPort, 6)) {
-                TcpSession(srcIp, srcPort, dstIp, dstPort)
-            }?.inbox?.put(l4)
+            6 -> {
+                if (dstPort == DOT_PORT) {
+                    // DoT (TCP 853): RST it. (UDP 853 = DoQ, blackholed above.)
+                    rstCount.incrementAndGet()
+                    val seq = intOf(l4, 4)
+                    writeTun(buildTcp(longToIp(dstIp), dstPort, longToIp(srcIp), srcPort,
+                        0, (seq + 1) and 0xFFFFFFFFL, 0x04, ByteArray(0)))
+                    return
+                }
+                getOrCreate(SessionKey(srcIp, srcPort, dstIp, dstPort, 6)) {
+                    TcpSession(srcIp, srcPort, dstIp, dstPort)
+                }?.inbox?.put(l4)
+            }
             // ICMP and everything else: drop (PoC).
         }
     }
@@ -193,6 +214,50 @@ class PacketForwarder(
                     break // idle timeout
                 }
                 writeTun(buildUdp(longToIp(srvIp), srvPort, longToIp(appIp), appPort, rp.data, 0, rp.length))
+            }
+            sock.close()
+        }
+
+        override fun close() {
+            socket?.close()
+        }
+    }
+
+    /**
+     * DNS proxy: forwards to the real resolver (1.1.1.1:53) but answers as if
+     * the response came from the address the app actually queried, so the
+     * app's kernel accepts it.
+     */
+    private inner class DnsSession(
+        private val appIp: Long, private val appPort: Int,
+        private val queriedIp: Long, private val queriedPort: Int
+    ) : Session() {
+        private var socket: DatagramSocket? = null
+
+        override fun run() {
+            val sock = DatagramSocket().apply { soTimeout = SESSION_IDLE_SECS * 1000 }
+            vpn.protect(sock) // keep relay traffic OUT of the tunnel
+            socket = sock
+            val upstream =
+                InetSocketAddress(InetAddress.getByAddress(longToIp(REAL_RESOLVER_IP)), REAL_RESOLVER_PORT)
+            while (running) {
+                val pkt = try {
+                    inbox.poll(SESSION_IDLE_SECS.toLong(), TimeUnit.SECONDS)
+                } catch (e: InterruptedException) {
+                    null
+                } ?: break
+                if (pkt.size < 8) continue
+                val payload = pkt.copyOfRange(8, pkt.size)
+                sock.send(DatagramPacket(payload, payload.size, upstream))
+                // Sequential model: one response per sent datagram (PoC).
+                val rbuf = ByteArray(BUF_SIZE)
+                val rp = DatagramPacket(rbuf, rbuf.size)
+                try {
+                    sock.receive(rp)
+                } catch (e: SocketTimeoutException) {
+                    break // idle timeout
+                }
+                writeTun(buildUdp(longToIp(queriedIp), queriedPort, longToIp(appIp), appPort, rp.data, 0, rp.length))
             }
             sock.close()
         }

@@ -11,13 +11,13 @@ import android.net.VpnService
  * Task 1.2 — PoC enforcement VPN.
  *
  * Proves the PRD's risk item (userspace VPN packet path):
- *  - DNS rewrites to the app (127.0.0.1) — queries then hit [PacketForwarder]
- *  - UDP 443 (QUIC) + 853 (DoT) blackholed — no bypass around the policy layer
+ *  - DNS rewrites to the app (10.8.0.2 virtual IP) — queries hit [PacketForwarder]
+ *  - UDP 443 (QUIC) + 853 (DoQ) blackholed; TCP 853 (DoT) RSTed — no bypass
+ *  - IPv6 routed in and dropped by the forwarder (apps fall back to IPv4)
  *  - everything else relayed through userspace sockets
  *
- * Known PoC limits (accepted per PRD): IPv4 only (IPv6 not routed = blocked),
- * QUIC over a userspace UDP relay is the weak link — this task exists to learn
- * exactly where it breaks.
+ * Known gap (logged for later tasks): DoH over plain TCP 443 cannot be
+ * port-blocked — needs an IP/SNI blocklist of known DoH endpoints.
  */
 class AgentVpnService : VpnService() {
 
@@ -50,11 +50,16 @@ class AgentVpnService : VpnService() {
         if (tunFd != null) return
 
         val builder = Builder()
-            // IPv4 only on purpose: no IPv6 address added, so v6 is not routed (= blocked).
-            .addAddress("10.8.0.2", 32)
+            // Route BOTH families into the tun; the forwarder drops v6 so apps
+            // fall back to IPv4 (IPv6 must not bypass the tunnel).
+            .addAddress("10.8.0.1", 32)
+            .addAddress("fd00:8::1", 128)
             .addRoute("0.0.0.0", 0)
-            // DNS lands in our userspace stack; PacketForwarder answers it.
-            .addDnsServer("127.0.0.1")
+            .addRoute("::", 0)
+            // DNS lands in our userspace stack: 10.8.0.2 is a virtual IP (not
+            // assigned to anything) that the default route pushes into the tun.
+            // (Loopback 127.0.0.1 would never enter the tun.)
+            .addDnsServer("10.8.0.2")
             .setSession("OutGate Family")
 
         tunFd = builder.establish()
