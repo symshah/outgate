@@ -22,6 +22,10 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ---
 
+### 1.2b DECISION (user + Claude rule, 2026-11-07): relay stays for 1.4; tun2socks/lwIP = documented fallback
+- Soak found the pause-restart bug (fixed, `c1b6f0a`) but NO relay stall — pages load in <1s through the tunnel, latency measured 1.7ms (under the <5ms target). Applies Claude consult #4's rule verbatim: "Clean: keep the current model into 1.4, with tun2socks as the documented fallback." User chose B (move on).
+- Fallback path if 1.4's 24h soak stalls: gVisor-netstack-based Go stack (per-flow src/dst metadata for getConnectionOwnerUid) over hev-socks5-tunnel (lean, but must confirm source-address recovery). 30-min spike + block-YouTube-by-UID acceptance test before committing to one.
+
 ### SOAK FINDING (1.2b soak, 2026-11-07) — pause kill-switch did not survive restart — FIXED
 - During the stress soak the hardcoded test app (YouTube) appeared to "stall". Root cause: a reinstall for the 1.2b build restarted the app process and reset the in-memory `enforcementPaused` flag to false → YouTube got silently re-blocked (VPN UID-drop). Not a relay stall: example/google/youtube all load instantly (0.35–0.83s) through the tunnel when pause is set.
 - Fix: `PolicyStore` persistence — pause now stored in SharedPreferences, loaded in `MainActivity.onCreate` (`PolicyStore.init`), written via `setPaused()`. Verified: pause ON → force-stop → relaunch → YouTube still reaches network through VPN (302) → kill-switch now survives restarts. Safety rule restored.
