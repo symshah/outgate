@@ -22,6 +22,14 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ---
 
+### 1.2b-lite relay hardening — DONE (commits 3090c71, 42920e8)
+- Single tun writer (1 bounded queue, 512, drained by one thread, fresh ByteBuffer per packet) — removes the shared-buffer race behind the BufferUnderflowException; queue-full dropped packets counted+logged (TCP retransmits recover).
+- MAX_SESSIONS overflow now LRU-evicts the idle-most session (RST toward app for TCP) instead of refusing new flows; sessions stamp lastSeen per feed.
+- shutdown proven: tun fd close → writer/reader EBADF → clean exit ('tun writer exited'), no hang.
+- LatencyProbe added (in-app 50× TCP connect to 1.1.1.1:443, median; can't use ICMP — relay drops it).
+- **Measured on S23:** direct baseline (VPN off) = **14.0 ms**, relayed (VPN on) = **1.7 ms**, both 50/50 connects OK → relay adds ~0 latency, **well under the <5 ms 1.4 target**.
+- Next: 30-min stress soak (YouTube 1080p + 500MB download + WhatsApp call + browsing) watching threads/memory/stalls; then decide keep-current vs tun2socks/lwIP for 1.4.
+
 ### 1.3 Lite block (Accessibility + UID drop) — DONE (re-scoped per Claude consult #3; runnable check passed on S23 Ultra 2026-11-07)
 - Files (all inside `android/agent/app`):
   - NEW `model/Policy.kt`: kotlinx.serialization model mirroring `protocol/policy.schema.json` (t, id, ts, policy_version, child_id, mode, safe, apps, time, new_app_default; Mode/AppState/NewAppDefault enums; SafeSettings/TimeRules/TimeWindow).
