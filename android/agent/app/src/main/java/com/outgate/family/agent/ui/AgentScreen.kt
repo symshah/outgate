@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -32,8 +33,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.outgate.family.agent.enforce.EventOutbox
 import com.outgate.family.agent.inventory.AppInventory
 import com.outgate.family.agent.inventory.InstalledApp
+import com.outgate.family.agent.model.PolicyRepository
 import com.outgate.family.agent.model.PolicyStore
 import com.outgate.family.agent.vpn.AgentVpnService
 import com.outgate.family.agent.vpn.LatencyProbe
@@ -49,6 +52,7 @@ fun AgentScreen() {
     var vpnActive by remember { mutableStateOf(false) }
     var paused by remember { mutableStateOf(PolicyStore.enforcementPaused.get()) }
     var apps by remember { mutableStateOf<List<InstalledApp>>(emptyList()) }
+    var requested by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) { apps = AppInventory.launchableApps(ctx) }
 
@@ -137,6 +141,55 @@ fun AgentScreen() {
 
             HorizontalDivider()
 
+            // Task 2.4 child panel: rules, remaining time, request button.
+            Text("What my parents can see", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "App rules, screen-time limits, schedules and Pause Internet come from the " +
+                    "policy. New apps default to ${PolicyRepository.current().newAppDefault.name}.",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Blocked apps:", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = blockedSummary(),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Remaining today:", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.width(8.dp))
+                var remaining by remember { mutableStateOf(remainingMinutes()) }
+                Text(
+                    text = if (remaining < 0) "no daily limit" else "$remaining min",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.weight(1f))
+                Button(onClick = {
+                    remaining = remainingMinutes()
+                }) { Text("Refresh") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = {
+                    // Request more time / install app: durable event the parent sees on the hub.
+                    EventOutbox.enqueue("request_more_time", mapOf("minutes" to 30))
+                    requested = true
+                }) {
+                    Text("Request more time")
+                }
+                Button(onClick = {
+                    ctx.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                }) { Text("Grant usage") }
+            }
+            if (requested) {
+                Text(
+                    "Request sent — a parent must approve it on the hub.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+
+            HorizontalDivider()
+
             Text("Installed apps (${apps.size})", style = MaterialTheme.typography.titleMedium)
             LazyColumn(modifier = Modifier.weight(1f)) {
                 items(apps) { app ->
@@ -165,4 +218,32 @@ private fun startVpn(ctx: Context) {
 
 private fun stopVpn(ctx: Context) {
     ctx.startService(Intent(ctx, AgentVpnService::class.java).setAction(AgentVpnService.ACTION_STOP))
+}
+
+/** Comma list of explicitly blocked app states from the active policy. */
+private fun blockedSummary(): String {
+    val p = PolicyRepository.current()
+    val blocked = p.apps.filterValues { it == com.outgate.family.agent.model.AppState.BLOCKED }.keys
+    return if (blocked.isEmpty()) "none" else blocked.joinToString(", ")
+}
+
+/** Minutes remaining today per daily_minutes (UsageStats foreground); -1 = no limit set. */
+private fun remainingMinutes(): Int {
+    val p = PolicyRepository.current()
+    if (p.time.dailyMinutes <= 0) return -1
+    return try {
+        val ctx = PolicyRepository.appContext() ?: return -1
+        val usm = ctx.getSystemService(android.app.usage.UsageStatsManager::class.java) ?: return -1
+        val dayStart = java.time.LocalDate.now()
+            .atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val stats = usm.queryUsageStats(
+            android.app.usage.UsageStatsManager.INTERVAL_DAILY, dayStart, System.currentTimeMillis()
+        )
+        val usedMin = stats.sumOf { s ->
+            if (s.packageName.startsWith("com.outgate")) 0L else s.totalTimeInForeground / 60_000L
+        }.toInt()
+        (p.time.dailyMinutes - usedMin).coerceAtLeast(0)
+    } catch (e: Exception) {
+        -1
+    }
 }

@@ -22,6 +22,11 @@ Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ong
 
 ---
 
+### 2.4 Child UI panel — DONE (Phase 2 complete)
+- ui/AgentScreen additions: "What my parents can see" (policy summary, new_app_default), blocked-app list from the active policy, remaining-today from UsageStats foreground vs `daily_minutes` (Refresh button), **Request more time** button → durable `request_more_time` event to the Room outbox (parent approves on the hub), Grant-usage shortcut.
+- On-device verified: panel renders ("Blocked apps: none", "no daily limit" under the v9 test policy); tapping Request queued `(2, request_more_time, ..., {"minutes":30})` in outbox.db.
+- **PHASE 2 (policy engine) COMPLETE: 2.1b/2.2/2.3/2.4/2.5 all done — 14/14 unit tests, on-device verified.** Next: Phase 3 (PC hub) — the dashboard the user asked about.
+
 ### 2.3 App watcher + 2.5 Room outbox — DONE
 - NEW `enforce/AppWatcherReceiver.kt` + manifest (PACKAGE_ADDED/PACKAGE_REMOVED, scheme=package): queues `app_installed`/`app_removed` events with label; ignores EXTRA_REPLACING (updates). Per Claude consult #5: the watcher NEVER edits the policy — unlisted-app blocking already falls back to `new_app_default` via StateResolver; the parent's decision arrives as the next policy version.
 - Outbox upgraded from prefs-JSON to **Room** (`enforce/OutboxDatabase.kt`: `OutboxEvent` entity + DAO insert/peekTop/deleteThrough/count; `EventOutbox` kept the same enqueue() API, now async on IO scope). Room 2.7.2 (2.6.1's kapt can't read Kotlin 2.1 metadata — `kotlinx-metadata` version clash, fixed by bumping).
