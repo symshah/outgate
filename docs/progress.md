@@ -6,7 +6,34 @@ Branch: `family` (from `ui/modern-indigo-style`).
 
 ---
 
+## Claude's decisions (baseline consult 2026-11-07 — authoritative, work from these)
+
+Source: `docs/claude-consults/responses/2026-11-07-baseline.md` (Claude Pro, ongoing session via debug Chrome :9334).
+
+1. **Name: ship as "OutGate Family."** "Outbound" belongs to outboundfirewall.com (separate product); mixing muddies both. Rename the PRD file to match; `OutboundWin` stays the internal repo name only. Do a trademark/app-store name check before anything public.
+2. **Lite-mode "Blocked" = option (c), best-effort block** (Lite mode has no Device Owner, so `setPackagesSuspended` is unavailable; most families won't factory-reset, so Lite is the common install):
+   - Network block by UID: `ConnectivityManager.getConnectionOwnerUid()` (API 29+, always available at minSdk 29) → drop every packet from the blocked app's UID.
+   - UI block via Accessibility: on `TYPE_WINDOW_STATE_CHANGED` with a blocked package in foreground → `performGlobalAction(GLOBAL_ACTION_HOME)` + "Blocked by parent" screen (also covers offline apps).
+   - Tamper detection: Accessibility disabled / VPN drops / Device Admin removed → queue event to hub → parent alerted on Telegram (Lite mode can only report, not prevent).
+   - Protocol: add `enforcement: "full" | "best_effort"` to per-app agent state NOW, before agents ship; dashboard shows how strong the block is.
+   - Caveat: Google Play restricts Accessibility API (allowed category with declaration); sideloaded builds unaffected.
+3. **Policy table: full history, append-only** (changes are rare/tiny; parent-facing audit trail; monotonic `policy_version` for clean sync after 7 offline days). Rolling windows for high-volume tables instead: ~90 days raw usage/DNS events, ~1 year daily aggregates.
+4. **Stale-IP fallback: no separate TCP probe.** Go straight to WebSocket with backoff + jitter (connect timeout ~3 s, cap ~5 min), race it against parallel mDNS (pin-verified hub wins; SPKI pin mismatch = "not the hub", not an error). Cache IP per network keyed by Wi-Fi identity; reset backoff on `ConnectivityManager` network-change callbacks; hold a `WifiManager.MulticastLock` while browsing (many builds drop mDNS without it).
+
+---
+
 ## 2026-11-07
+
+### 1.2 Agent VPN core — CODE COMPLETE, BUILD GREEN (runtime check pending test phone)
+- Files (all new/changed inside `android/agent/app` only, per approved boundary):
+  - NEW `vpn/AgentVpnService.kt` (93 lines): VpnService; 10.8.0.1/32 + default route 0.0.0.0/0 + MTU 1280 + `addDnsServer("127.0.0.1")` (all DNS forced into the app); tun fd → PacketForwarder; service protected.
+  - NEW `vpn/PacketForwarder.kt` (453 lines): userspace IPv4 relay off the tun fd — UDP :53 proxied to 1.1.1.1 (DNS hits the app, responses written back to tun); UDP :443 + :853 blackholed (QUIC + DoT kill); other UDP relayed; TCP relayed via real Sockets with handshake faked toward the tun; per-session threads, 5-tuple session map, idle timeout; `vpn.protect()` on every relay socket (instance method in API 36).
+  - MOD `AndroidManifest.xml`: `android.permission.VPN_SERVICE` + `VpnService` declaration.
+  - MOD `ui/AgentScreen.kt`: VPN start/stop toggle.
+- Check: `gradlew.bat assembleDebug` → **BUILD SUCCESSFUL, app-debug.apk (25.7MB)**.
+- Compile fixes vs scaffold: `android.vpn.VpnService` → `android.net.VpnService` (no `android.vpn` package exists); `Builder.addDns` → `addDnsServer`; static `VpnService.protect()` → instance call (API 36); `FileDescriptor.write` (nonexistent) → `FileOutputStream(fd).channel.write(ByteBuffer)`; `stop()` clashed with `Thread.stop()` → `shutdown()`; `val in` (Kotlin keyword) → `inStream`; `InetSocketAddress(longToIp,…)` → `InetSocketAddress(InetAddress.getByAddress(…), port)`.
+- REMAINING (task's runnable check): with VPN active — Chrome loads pages, DNS hits the app (logcat), QUIC/DoT blackholed, normal traffic relays. Needs the test phone connected (adb devices empty as of 0.3). Claude's guidance: keep this acceptance test narrow; the hand-rolled userspace TCP relay is the riskiest Phase-1 piece — consider a tun2socks/lwIP-style library before Phase 2.
+- Claude consult #2 sent 2026-11-07 (build green + device decision) — `docs/claude-consults/2026-11-07-task12-vpn-build-green.md`, reply in `responses/`.
 
 ### 0.4 Protocol files — DONE
 - Files: `protocol/message.schema.json`, `protocol/policy.schema.json`, `protocol/messages.md`, `protocol/examples/{hello,policy,command,ack,events,apps,live,live_on,live_off,heartbeat}.json` (10 examples)

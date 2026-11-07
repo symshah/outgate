@@ -1,0 +1,453 @@
+package com.outgate.family.agent.vpn
+
+import android.net.VpnService
+import android.system.Os
+import android.util.Log
+import java.io.FileDescriptor
+import java.io.FileOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+import kotlin.random.Random
+
+/**
+ * Task 1.2 — userspace packet relay (PoC).
+ *
+ * Reads IPv4 packets from the VPN tun fd:
+ *  - UDP :53  -> proxied to a real resolver (1.1.1.1) — proves DNS reaches the app
+ *  - UDP :443 / :853 -> blackholed (QUIC + DoT kill)
+ *  - UDP (else) -> relayed via DatagramSocket
+ *  - TCP  -> relayed via real Sockets with handshaking faked to the app and
+ *            seq/ack translation in both directions
+ *  - IPv6 / ICMP / other -> dropped (PoC is IPv4-only)
+ *
+ * PoC simplifications (documented, to be revisited in Phase 2):
+ *  - UDP is sequential request/response per session
+ *  - no per-app bypass, no policy table yet (that's the hub's job)
+ */
+class PacketForwarder(
+    private val tun: FileDescriptor,
+    private val vpn: VpnService,
+) : Thread() {
+
+    companion object {
+        private const val TAG = "AgentVpnFwd"
+        private const val BUF_SIZE = 65536
+        private const val MAX_SESSIONS = 256
+        private const val TCP_READ_MAX = 4096
+        private const val SESSION_IDLE_SECS = 30
+        private val BLACKHOLED_UDP_PORTS = setOf(443, 853)
+        private const val REAL_RESOLVER_IP = 0x01010101L // 1.1.1.1
+        private const val REAL_RESOLVER_PORT = 53
+    }
+
+    private data class SessionKey(
+        val src: Long, val srcPort: Int,
+        val dst: Long, val dstPort: Int,
+        val proto: Int
+    )
+
+    private abstract class Session {
+        val inbox = LinkedBlockingQueue<ByteArray>()
+        abstract fun run()
+        abstract fun close()
+    }
+
+    private val sessions = ConcurrentHashMap<SessionKey, Session>()
+    private val active = AtomicInteger(0)
+    private val blackholed = AtomicInteger(0)
+    private val dnsCount = AtomicInteger(0)
+    private val ipId = AtomicInteger(0)
+    private val tunLock = Any()
+
+    @Volatile private var running = true
+
+    override fun run() {
+        val buf = ByteArray(BUF_SIZE)
+        while (running) {
+            val n = try {
+                Os.read(tun, buf, 0, BUF_SIZE)
+            } catch (e: Exception) {
+                break
+            }
+            if (n <= 0) continue
+            dispatch(buf, n)
+        }
+    }
+
+    private val tunOut = FileOutputStream(tun).channel
+
+    fun shutdown() {
+        running = false
+        sessions.values.forEach { runCatching { it.close() } }
+        sessions.clear()
+    }
+
+    // region dispatch
+
+    private fun dispatch(pkt: ByteArray, len: Int) {
+        if (len < 20) return
+        if ((pkt[0].toInt() ushr 4) != 4) return // IPv6: not routed, drop
+
+        val ihl = (pkt[0].toInt() and 0x0F) * 4
+        val totalLen = ((pkt[2].toInt() and 0xFF) shl 8) or (pkt[3].toInt() and 0xFF)
+        if (totalLen < ihl || totalLen > len) return
+
+        val proto = pkt[9].toInt() and 0xFF
+        val srcIp = ipToLong(pkt, 12)
+        val dstIp = ipToLong(pkt, 16)
+        val l4 = pkt.copyOfRange(ihl, totalLen)
+        if (l4.size < 2) return
+        val srcPort = shortOf(l4, 0)
+        val dstPort = shortOf(l4, 2)
+
+        when (proto) {
+            17 -> {
+                when (dstPort) {
+                    53 -> {
+                        dnsCount.incrementAndGet()
+                        // DNS reaches the app: proxy to the real resolver.
+                        getOrCreate(SessionKey(srcIp, srcPort, REAL_RESOLVER_IP, REAL_RESOLVER_PORT, 17)) {
+                            UdpSession(srcIp, srcPort, REAL_RESOLVER_IP, REAL_RESOLVER_PORT)
+                        }?.inbox?.put(l4)
+                    }
+                    in BLACKHOLED_UDP_PORTS -> blackholed.incrementAndGet()
+                    else -> getOrCreate(SessionKey(srcIp, srcPort, dstIp, dstPort, 17)) {
+                        UdpSession(srcIp, srcPort, dstIp, dstPort)
+                    }?.inbox?.put(l4)
+                }
+            }
+            6 -> getOrCreate(SessionKey(srcIp, srcPort, dstIp, dstPort, 6)) {
+                TcpSession(srcIp, srcPort, dstIp, dstPort)
+            }?.inbox?.put(l4)
+            // ICMP and everything else: drop (PoC).
+        }
+    }
+
+    private inline fun getOrCreate(key: SessionKey, create: () -> Session): Session? {
+        sessions[key]?.let { return it }
+        if (active.get() >= MAX_SESSIONS) return null
+        val s = create()
+        val prev = sessions.putIfAbsent(key, s)
+        if (prev != null) {
+            runCatching { s.close() }
+            return prev
+        }
+        active.incrementAndGet()
+        thread(start = true, name = "sess-${key.proto}-${key.srcPort}-${key.dstPort}") {
+            try {
+                s.run()
+            } catch (e: Exception) {
+                Log.d(TAG, "session ${key}: ${e.message}")
+            } finally {
+                sessions.remove(key)
+                active.decrementAndGet()
+            }
+        }
+        return s
+    }
+
+    // endregion
+
+    // region UDP
+
+    private inner class UdpSession(
+        private val appIp: Long, private val appPort: Int,
+        private val srvIp: Long, private val srvPort: Int
+    ) : Session() {
+        private var socket: DatagramSocket? = null
+
+        override fun run() {
+            val sock = DatagramSocket().apply { soTimeout = SESSION_IDLE_SECS * 1000 }
+            vpn.protect(sock) // keep relay traffic OUT of the tunnel
+            socket = sock
+            while (running) {
+                val pkt = try {
+                    inbox.poll(SESSION_IDLE_SECS.toLong(), TimeUnit.SECONDS)
+                } catch (e: InterruptedException) {
+                    null
+                } ?: break
+                if (pkt.size < 8) continue
+                val payload = pkt.copyOfRange(8, pkt.size)
+                sock.send(
+                    DatagramPacket(
+                        payload, payload.size,
+                        InetSocketAddress(InetAddress.getByAddress(longToIp(srvIp)), srvPort)
+                    )
+                )
+                // Sequential model: one response per sent datagram (PoC).
+                val rbuf = ByteArray(BUF_SIZE)
+                val rp = DatagramPacket(rbuf, rbuf.size)
+                try {
+                    sock.receive(rp)
+                } catch (e: SocketTimeoutException) {
+                    break // idle timeout
+                }
+                writeTun(buildUdp(longToIp(srvIp), srvPort, longToIp(appIp), appPort, rp.data, 0, rp.length))
+            }
+            sock.close()
+        }
+
+        override fun close() {
+            socket?.close()
+        }
+    }
+
+    // endregion
+
+    // region TCP
+
+    private inner class TcpSession(
+        private val appIp: Long, private val appPort: Int,
+        private val srvIp: Long, private val srvPort: Int
+    ) : Session() {
+        private var socket: Socket? = null
+        @Volatile private var appAcked = 0L
+        @Volatile private var srvSeq = 0L
+        @Volatile private var finSent = false
+
+        override fun run() {
+            val sock = Socket()
+            vpn.protect(sock) // keep relay traffic OUT of the tunnel
+            socket = sock
+            val outThread = thread(start = true, name = "tcp-out") { pumpOutbound(sock) }
+            pumpInbound(sock)
+            runCatching { sock.close() }
+            outThread.join()
+        }
+
+        override fun close() {
+            socket?.close()
+        }
+
+        private fun pumpInbound(sock: Socket) {
+            var synSeen = false
+            try {
+                while (running) {
+                    val pkt = try {
+                        inbox.poll(SESSION_IDLE_SECS.toLong(), TimeUnit.SECONDS)
+                    } catch (e: InterruptedException) {
+                        null
+                    } ?: break
+                    if (pkt.size < 20) continue
+                    val seq = intOf(pkt, 4)
+                    val off = (pkt[12].toInt() ushr 2) * 4
+                    val flags = pkt[13].toInt() and 0xFF
+                    val payload = if (off < pkt.size) pkt.copyOfRange(off, pkt.size) else ByteArray(0)
+
+                    when {
+                        flags and 0x02 != 0 && payload.isEmpty() -> {
+                            // App SYN: fake the handshake toward the app.
+                            val appIsn = (seq + 1) and 0xFFFFFFFFL
+                            appAcked = appIsn
+                            srvSeq = (1 + Random.nextInt(Int.MAX_VALUE - 1)).toLong()
+                            writeTun(buildTcp(longToIp(srvIp), srvPort, longToIp(appIp), appPort, srvSeq, appAcked, 0x12, ByteArray(0)))
+                            srvSeq = (srvSeq + 1) and 0xFFFFFFFFL
+                            synSeen = true
+                            thread(start = true, name = "tcp-connect") {
+                                try {
+                                    sock.connect(InetSocketAddress(InetAddress.getByAddress(longToIp(srvIp)), srvPort), 10_000)
+                                } catch (e: Exception) {
+                                    Log.d(TAG, "tcp connect to :$srvPort failed: ${e.message}")
+                                    runCatching {
+                                        if (!finSent) {
+                                            finSent = true
+                                            writeTun(buildTcp(longToIp(srvIp), srvPort, longToIp(appIp), appPort, srvSeq, appAcked, 0x11, ByteArray(0)))
+                                            srvSeq = (srvSeq + 1) and 0xFFFFFFFFL
+                                        }
+                                    }
+                                    sock.close()
+                                }
+                            }
+                        }
+                        synSeen && payload.isNotEmpty() -> {
+                            try {
+                                sock.getOutputStream().write(payload)
+                                appAcked = (appAcked + payload.size) and 0xFFFFFFFFL
+                            } catch (e: Exception) {
+                                sock.close()
+                                break
+                            }
+                        }
+                        flags and 0x01 != 0 -> runCatching { sock.shutdownOutput() } // FIN
+                        flags and 0x04 != 0 -> {
+                            sock.close()
+                            break
+                        }
+                        // Pure ACKs: the real socket's kernel handles its own ACKs.
+                    }
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "tcp inbound pump ended: ${e.message}")
+            }
+        }
+
+        private fun pumpOutbound(sock: Socket) {
+            try {
+                val inStream = sock.getInputStream()
+                val buf = ByteArray(TCP_READ_MAX)
+                while (true) {
+                    val n = inStream.read(buf)
+                    if (n < 0) {
+                        sendFin()
+                        break
+                    }
+                    if (n == 0) continue
+                    val seg = buildTcp(longToIp(srvIp), srvPort, longToIp(appIp), appPort, srvSeq, appAcked, 0x10, buf.copyOfRange(0, n))
+                    srvSeq = (srvSeq + n) and 0xFFFFFFFFL
+                    writeTun(seg)
+                }
+            } catch (e: Exception) {
+                sendFin()
+            }
+        }
+
+        private fun sendFin() {
+            if (finSent) return
+            finSent = true
+            runCatching {
+                writeTun(buildTcp(longToIp(srvIp), srvPort, longToIp(appIp), appPort, srvSeq, appAcked, 0x11, ByteArray(0)))
+                srvSeq = (srvSeq + 1) and 0xFFFFFFFFL
+            }
+        }
+    }
+
+    // endregion
+
+    // region packet building
+
+    private fun writeTun(pkt: ByteArray) {
+        synchronized(tunLock) {
+            tunOut.write(ByteBuffer.wrap(pkt))
+        }
+    }
+
+    private fun buildUdp(
+        srcIp: ByteArray, srcPort: Int,
+        dstIp: ByteArray, dstPort: Int,
+        payload: ByteArray, payloadOff: Int, payloadLen: Int
+    ): ByteArray {
+        val udpLen = 8 + payloadLen
+        val pkt = ByteArray(20 + udpLen)
+        pkt[0] = 0x45
+        writeShort(pkt, 2, 20 + udpLen)
+        writeShort(pkt, 4, ipId.getAndIncrement() and 0xFFFF)
+        writeShort(pkt, 6, 0x4000) // DF
+        pkt[8] = 64
+        pkt[9] = 17
+        System.arraycopy(srcIp, 0, pkt, 12, 4)
+        System.arraycopy(dstIp, 0, pkt, 16, 4)
+        writeShort(pkt, 20, srcPort)
+        writeShort(pkt, 22, dstPort)
+        writeShort(pkt, 24, udpLen)
+        System.arraycopy(payload, payloadOff, pkt, 28, payloadLen)
+        // UDP checksum (pseudo header).
+        val pseudo = ByteArray(12)
+        System.arraycopy(srcIp, 0, pseudo, 0, 4)
+        System.arraycopy(dstIp, 0, pseudo, 4, 4)
+        pseudo[9] = 17
+        writeShort(pseudo, 10, udpLen)
+        val s = cksum(pkt, 20, udpLen, pseudo)
+        writeShort(pkt, 26, if (s == 0) 0xFFFF else s)
+        writeShort(pkt, 16, cksum(pkt, 0, 20))
+        return pkt
+    }
+
+    private fun buildTcp(
+        srcIp: ByteArray, srcPort: Int,
+        dstIp: ByteArray, dstPort: Int,
+        seq: Long, ack: Long, flags: Int,
+        payload: ByteArray
+    ): ByteArray {
+        val tcpLen = 20 + payload.size
+        val pkt = ByteArray(20 + tcpLen)
+        // IP header.
+        pkt[0] = 0x45
+        writeShort(pkt, 2, 20 + tcpLen)
+        writeShort(pkt, 4, ipId.getAndIncrement() and 0xFFFF)
+        writeShort(pkt, 6, 0x4000) // DF
+        pkt[8] = 64
+        pkt[9] = 6
+        System.arraycopy(srcIp, 0, pkt, 12, 4)
+        System.arraycopy(dstIp, 0, pkt, 16, 4)
+        // TCP header.
+        writeShort(pkt, 20, srcPort)
+        writeShort(pkt, 22, dstPort)
+        writeInt(pkt, 24, seq)
+        writeInt(pkt, 28, ack)
+        pkt[32] = 0x50 // data offset = 5 words, no options
+        pkt[33] = flags.toByte()
+        writeShort(pkt, 34, 65535) // window
+        System.arraycopy(payload, 0, pkt, 40, payload.size)
+        // TCP checksum (pseudo header).
+        val pseudo = ByteArray(12)
+        System.arraycopy(srcIp, 0, pseudo, 0, 4)
+        System.arraycopy(dstIp, 0, pseudo, 4, 4)
+        pseudo[9] = 6
+        writeShort(pseudo, 10, tcpLen)
+        writeShort(pkt, 36, cksum(pkt, 20, tcpLen, pseudo))
+        writeShort(pkt, 16, cksum(pkt, 0, 20))
+        return pkt
+    }
+
+    private fun cksum(data: ByteArray, off: Int, len: Int, pseudo: ByteArray? = null): Int {
+        var sum = 0L
+        var i = off
+        val end = off + len
+        while (i + 1 < end) {
+            sum += ((data[i].toLong() and 0xFF) shl 8) or (data[i + 1].toLong() and 0xFF)
+            i += 2
+        }
+        if (i < end) sum += data[i].toLong() and 0xFF
+        if (pseudo != null) {
+            for (j in pseudo.indices) sum += pseudo[j].toLong() and 0xFF
+        }
+        while (sum ushr 16 != 0L) sum = (sum and 0xFFFF) + (sum ushr 16)
+        return (sum.inv() and 0xFFFF).toInt()
+    }
+
+    // endregion
+
+    // region ip helpers
+
+    private fun ipToLong(b: ByteArray, off: Int): Long =
+        ((b[off].toLong() and 0xFF) shl 24) or
+            ((b[off + 1].toLong() and 0xFF) shl 16) or
+            ((b[off + 2].toLong() and 0xFF) shl 8) or
+            (b[off + 3].toLong() and 0xFF)
+
+    private fun longToIp(v: Long): ByteArray =
+        byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
+
+    private fun shortOf(b: ByteArray, off: Int): Int =
+        ((b[off].toInt() and 0xFF) shl 8) or (b[off + 1].toInt() and 0xFF)
+
+    private fun intOf(b: ByteArray, off: Int): Long =
+        ((b[off].toLong() and 0xFF) shl 24) or
+            ((b[off + 1].toLong() and 0xFF) shl 16) or
+            ((b[off + 2].toLong() and 0xFF) shl 8) or
+            (b[off + 3].toLong() and 0xFF)
+
+    private fun writeShort(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v ushr 8).toByte()
+        b[off + 1] = v.toByte()
+    }
+
+    private fun writeInt(b: ByteArray, off: Int, v: Long) {
+        b[off] = (v ushr 24).toByte()
+        b[off + 1] = (v ushr 16).toByte()
+        b[off + 2] = (v ushr 8).toByte()
+        b[off + 3] = v.toByte()
+    }
+
+    // endregion
+}
