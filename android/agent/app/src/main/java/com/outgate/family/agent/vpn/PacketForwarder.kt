@@ -50,10 +50,11 @@ class PacketForwarder(
         private const val TCP_READ_MAX = 4096
         private const val TCP_MSS = 1360 // well under 1500 MTU - 40 hdr
         private const val SESSION_IDLE_SECS = 30
-        private val BLACKHOLED_UDP_PORTS = setOf(443, 853) // QUIC + DoQ
-        private const val DOT_PORT = 853 // DoT runs TCP 853 -> RST
-        private const val REAL_RESOLVER_IP = 0x01010101L // 1.1.1.1
-        private const val REAL_RESOLVER_PORT = 53
+                private val BLACKHOLED_UDP_PORTS = setOf(443, 853) // QUIC + DoQ
+                private const val DOT_PORT = 853 // DoT runs TCP 853 -> RST
+                private const val REAL_RESOLVER_IP = 0x01010101L // 1.1.1.1
+                private const val REAL_RESOLVER_PORT = 53
+                private const val TUN_WRITE_MAX = 512 // bounded writer queue; backpressure to sessions
     }
 
     private data class SessionKey(
@@ -63,10 +64,15 @@ class PacketForwarder(
     )
 
     private abstract class Session {
-        val inbox = LinkedBlockingQueue<ByteArray>()
-        abstract fun run()
-        abstract fun close()
-    }
+                val inbox = LinkedBlockingQueue<ByteArray>()
+                @Volatile var lastSeen: Long = System.currentTimeMillis()
+                abstract fun run()
+                abstract fun close()
+                fun feed(pkt: ByteArray) {
+                    lastSeen = System.currentTimeMillis()
+                    inbox.put(pkt)
+                }
+            }
 
     private val sessions = ConcurrentHashMap<SessionKey, Session>()
     private val active = AtomicInteger(0)
@@ -75,8 +81,7 @@ class PacketForwarder(
     private val v6Dropped = AtomicInteger(0)
     private val dnsCount = AtomicInteger(0)
     private val ipId = AtomicInteger(0)
-        private val tunLock = Any()
-        // Task 1.3: per-5-tuple owner-uid cache. Resolved once on a new flow, never per packet.
+            // Task 1.3: per-5-tuple owner-uid cache. Resolved once on a new flow, never per packet.
         private val uidCache = ConcurrentHashMap<SessionKey, Int>()
         private val blockedDrop = AtomicInteger(0)
 
@@ -117,21 +122,49 @@ class PacketForwarder(
 
     private val tunOut = FileOutputStream(tun).channel
 
-    init {
-        // tun fd comes back non-blocking from VpnManagerService (it polls with
-        // epoll); the read loop wants blocking semantics, so clear O_NONBLOCK.
-        // F_GETFL=3, F_SETFL=4, O_NONBLOCK=0x800 (Bionic values).
-        runCatching {
-            val flags = Os.fcntlInt(tun, 3 /* F_GETFL */, 0)
-            Os.fcntlInt(tun, 4 /* F_SETFL */, flags and 0x800.inv())
-        }.onFailure { Log.w(TAG, "fcntl clear O_NONBLOCK failed: $it") }
-    }
+        // 1.2b-lite: EVERY tun write goes through one bounded queue drained by one writer thread.
+        // This removes the shared-buffer race (each packet is wrapped in a fresh ByteBuffer at drain
+        // time), which is the prime suspect behind the BufferUnderflowException on session teardown.
+        private val writerQueue = LinkedBlockingQueue<ByteArray>(TUN_WRITE_MAX)
+        private val tunWriteDropped = AtomicInteger(0)
+        private val tunWriteTotal = AtomicInteger(0)
+        @Volatile private var writerStarted = false
+        private val writerLock = Any()
 
-    fun shutdown() {
-        running = false
-        sessions.values.forEach { runCatching { it.close() } }
-        sessions.clear()
-    }
+        private fun startWriter() {
+            synchronized(writerLock) {
+                if (writerStarted) return
+                writerStarted = true
+                thread(start = true, name = "tun-writer") {
+                                    while (running || !writerQueue.isEmpty()) {
+                        val pkt = writerQueue.poll(250, TimeUnit.MILLISECONDS) ?: continue
+                        runCatching {
+                            tunOut.write(ByteBuffer.wrap(pkt))
+                            tunWriteTotal.incrementAndGet()
+                        }.onFailure {
+                            Log.w(TAG, "tun write failed: $it")
+                        }
+                    }
+                    Log.i(TAG, "tun writer exited")
+                }
+            }
+        }
+
+        init {
+            // tun fd comes back non-blocking from VpnManagerService (it polls with
+            // epoll); the read loop wants blocking semantics, so clear O_NONBLOCK.
+            // F_GETFL=3, F_SETFL=4, O_NONBLOCK=0x800 (Bionic values).
+            runCatching {
+                val flags = Os.fcntlInt(tun, 3 /* F_GETFL */, 0)
+                Os.fcntlInt(tun, 4 /* F_SETFL */, flags and 0x800.inv())
+            }.onFailure { Log.w(TAG, "fcntl clear O_NONBLOCK failed: $it") }
+        }
+
+        fun shutdown() {
+            running = false
+            sessions.values.forEach { runCatching { it.close() } }
+            sessions.clear()
+        }
 
     // region dispatch
 
@@ -164,8 +197,8 @@ class PacketForwarder(
                         // answer as the address the app queried (catches
                         // hardcoded 8.8.8.8 too — the :53 match is destination-agnostic).
                         getOrCreate(SessionKey(srcIp, srcPort, dstIp, dstPort, 17)) {
-                            DnsSession(srcIp, srcPort, dstIp, dstPort)
-                        }?.inbox?.put(l4)
+                                                    DnsSession(srcIp, srcPort, dstIp, dstPort)
+                                                }?.feed(l4)
                     }
                     in BLACKHOLED_UDP_PORTS -> blackholed.incrementAndGet()
                                         else -> {
@@ -174,8 +207,8 @@ class PacketForwarder(
                                                 blockedDrop.incrementAndGet() // silent UDP drop
                                             } else {
                                                 getOrCreate(key) {
-                                                    UdpSession(srcIp, srcPort, dstIp, dstPort)
-                                                }?.inbox?.put(l4)
+                                                                                                    UdpSession(srcIp, srcPort, dstIp, dstPort)
+                                                                                                }?.feed(l4)
                                             }
                                         }
                 }
@@ -198,8 +231,8 @@ class PacketForwarder(
                                         0, (seq + 1) and 0xFFFFFFFFL, 0x14 /* RST|ACK */, ByteArray(0)))
                                 } else {
                                     getOrCreate(key) {
-                                        TcpSession(srcIp, srcPort, dstIp, dstPort)
-                                    }?.inbox?.put(l4)
+                                                                            TcpSession(srcIp, srcPort, dstIp, dstPort)
+                                                                        }?.feed(l4)
                                 }
                             }
                             // ICMP and everything else: drop (PoC).
@@ -247,11 +280,50 @@ class PacketForwarder(
         }
     }
 
-    private inline fun getOrCreate(key: SessionKey, create: () -> Session): Session? {
-        sessions[key]?.let { return it }
-        if (active.get() >= MAX_SESSIONS) return null
-        val s = create()
-        val prev = sessions.putIfAbsent(key, s)
+    // LRU: cap thread-blast. Sessions stamp lastSeen on each inbox put; on overflow evict the
+            // idle-most entry (RST toward the app for TCP, and close its socket). Cheap linear scan
+            // is fine: MAX_SESSIONS is small and the overflow path is rare.
+            private fun evictOldest() {
+                var oldestKey: SessionKey? = null
+                var oldestTs = Long.MAX_VALUE
+                var oldestProto = 0
+                var oldestDstIp = 0L
+                var oldestDstPort = 0
+                var oldestSrcIp = 0L
+                var oldestSrcPort = 0
+                for ((k, s) in sessions) {
+                    val t = s.lastSeen
+                    if (t < oldestTs) {
+                        oldestTs = t
+                        oldestKey = k
+                        oldestProto = k.proto
+                        oldestDstIp = k.dst
+                        oldestDstPort = k.dstPort
+                        oldestSrcIp = k.src
+                        oldestSrcPort = k.srcPort
+                    }
+                }
+                val k = oldestKey ?: return
+                val victim = sessions.remove(k) ?: return
+                val kk = k
+                runCatching { victim.close() }
+                active.decrementAndGet()
+                if (oldestProto == 6) {
+                    // RST toward the app so it doesn't wait for a timeout on the evicted session.
+                    writeTun(buildTcp(longToIp(oldestDstIp), oldestDstPort, longToIp(oldestSrcIp), oldestSrcPort,
+                        0, 0, 0x04 /* RST */, ByteArray(0)))
+                }
+                Log.w(TAG, "evicted idle session $kk (oldest ts=$oldestTs)")
+            }
+
+            private inline fun getOrCreate(key: SessionKey, create: () -> Session): Session? {
+            sessions[key]?.let { return it }
+            if (active.get() >= MAX_SESSIONS) {
+                evictOldest()
+            }
+            if (active.get() >= MAX_SESSIONS) return null
+            val s = create()
+            val prev = sessions.putIfAbsent(key, s)
         if (prev != null) {
             runCatching { s.close() }
             return prev
@@ -517,10 +589,12 @@ class PacketForwarder(
     // region packet building
 
     private fun writeTun(pkt: ByteArray) {
-        synchronized(tunLock) {
-            tunOut.write(ByteBuffer.wrap(pkt))
+            startWriter() // idempotent — starts once on first use
+            if (!writerQueue.offer(pkt)) {
+                tunWriteDropped.incrementAndGet()
+                Log.w(TAG, "tun writer queue full, dropping packet (dropped=${tunWriteDropped.get()})")
+            }
         }
-    }
 
     private fun buildUdp(
         srcIp: ByteArray, srcPort: Int,
