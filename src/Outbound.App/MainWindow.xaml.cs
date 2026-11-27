@@ -131,6 +131,15 @@ public partial class MainWindow : FluentWindow
 
         Loaded += (_, _) =>
         {
+            // Load the persisted mode (the Settings page writes it to settings.json). Without this
+            // read-back the chosen mode was lost on every restart — only theme/location survived.
+            try
+            {
+                var persistedMode = AppSettingsFile.Read()["mode"]?.GetValue<string>();
+                if (persistedMode != null && Enum.TryParse<Outbound.Core.Policy.Mode>(persistedMode, true, out var pm))
+                    _policy.Engine.Settings.Mode = pm;
+            }
+            catch { /* best-effort: fall through to the default (Learn) */ }
             // Startup mode override (--mode ask|learn|strict) beats the persisted setting.
             if (App.StartupMode is string m && Enum.TryParse<Outbound.Core.Policy.Mode>(m, true, out var mm))
                 _policy.Engine.Settings.Mode = mm;
